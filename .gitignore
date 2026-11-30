@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+data/
+07_실험/
+logs/
+ckpt/
+STOP

@@ -1,0 +1,5 @@
+# 분석 재현용 (GPU 불필요). 실험 자체는 PyTorch 2.1.2 + CUDA 11.8에서 돌렸다.
+torch==2.1.2
+torchvision==0.16.2
+numpy==1.26.4
+pillow==9.5.0
