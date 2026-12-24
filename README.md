@@ -2,7 +2,7 @@
 
 **Is It Safe to Remove Bias Terms? Testing a Large-Model Convention on Small Models**
 
-임대윤 (Daeyun Lim) · 수원대학교 데이터과학부 · 캡스톤디자인1 (2026)
+임대윤 (Daeyun Lim) · 수원대학교 AI데이터과학부 · 캡스톤디자인1 (2026)
 📄 [논문 (PDF)](paper/bias_paper.pdf) · 🖼️ [포스터 (PDF)](poster/bias_poster.pdf)
 
 ---
