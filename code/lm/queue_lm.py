@@ -270,7 +270,7 @@ def gpu_state(gpu, exclude=frozenset()):
                              capture_output=True, text=True, timeout=30).stdout
         for line in out.splitlines():
             f = line.split()
-            if not f or f[0].startswith("#") or len(f) < 4 or "C" not in f[2]:
+            if not f or f[0].startswith("#") or len(f) < 4 or "C" not in f[2] or not f[1].isdigit():
                 continue
             pid, sm = f[1], f[3]
             user = subprocess.run(["ps", "-o", "user=", "-p", pid], capture_output=True, text=True).stdout.strip()
@@ -281,6 +281,8 @@ def gpu_state(gpu, exclude=frozenset()):
         apps = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader", "-i", str(gpu)],
                               capture_output=True, text=True, timeout=30).stdout.split()
         for pid in apps:
+            if not pid.isdigit():       # 프로세스가 없을 때 안내 문구가 나오는 드라이버가 있어도 무시한다
+                continue
             user = subprocess.run(["ps", "-o", "user=", "-p", pid], capture_output=True, text=True).stdout.strip()
             if user == ME and int(pid) not in exclude:
                 own = True
