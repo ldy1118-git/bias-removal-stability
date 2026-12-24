@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import MAIN_COMPILE, MAIN_LOGITS, MICRO, RES, file_name, run_key  # noqa: E402
+from common import MAIN_COMPILE, MAIN_LOGITS, RES, code_rev, file_name, micro_for, run_key  # noqa: E402
 from data import ChunkSampler, load_meta, open_tokens, train_files, val_batch, val_file  # noqa: E402
 from model import GPT, GPTConfig, count_params, expected_counts, init_weights  # noqa: E402
 
@@ -55,7 +55,7 @@ def parse(argv=None):
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--lr-min", type=float, default=1e-5)
     ap.add_argument("--batch", type=int, default=64, help="실효 배치(시퀀스 수)")
-    ap.add_argument("--micro", type=int, default=0, help="마이크로 배치. 0이면 common.MICRO의 크기별 값")
+    ap.add_argument("--micro", type=int, default=0, help="마이크로 배치. 0이면 common.MICRO의 정밀도·크기별 값")
     ap.add_argument("--T", type=int, default=512)
     ap.add_argument("--wd", type=float, default=1e-4, help="독립 weight decay. PyTorch에는 wd/lr로 넘긴다")
     ap.add_argument("--zloss", type=float, default=1e-4)
@@ -83,7 +83,7 @@ def key_of(a) -> str:
 
 
 def micro_of(a) -> int:
-    m = a.micro or MICRO.get(a.d, a.batch)
+    m = a.micro or micro_for(a.d, a.precision)
     if a.batch % m:
         raise ValueError(f"배치 {a.batch}가 마이크로 배치 {m}로 나눠지지 않는다")
     return m
@@ -235,7 +235,10 @@ def run(a, key: str, dev: str) -> dict:
     torch.cuda.reset_peak_memory_stats()
     meta = load_meta()
     H = meta.get("unigram_entropy")
+    if H is None and not a.no_save:      # 없으면 학습 정체 판정(§4.4)이 꺼진다
+        raise RuntimeError("meta.json에 유니그램 엔트로피가 없다(prep_data.py를 먼저 돌린다)")
     micro = micro_of(a)
+    rev = code_rev()
 
     model = build_model(a, dev)
     pc = count_params(model)
@@ -265,7 +268,7 @@ def run(a, key: str, dev: str) -> dict:
     t_eval = time.time() - t_eval
     print(f"[l0] {l0:.4f}", flush=True)
 
-    ce_h, gn_h, sc_h, sk_h = [], [], [], []
+    ce_h, gn_h, sc_h, sk_h, dt_h = [], [], [], [], []
     snaps, curve = [], []
     win = deque(maxlen=MA_WIN)
     min_ma, bad, nan_run = math.inf, 0, 0
@@ -283,8 +286,9 @@ def run(a, key: str, dev: str) -> dict:
             g["lr"] = lr_t
         t0 = time.time()
         ce, gn, sc, sk = train_step(model, opt, scaler, sampler, a, micro, amp, dev, fns)
-        t_train += time.time() - t0
-        ce_h.append(ce), gn_h.append(gn), sc_h.append(sc), sk_h.append(sk)
+        dt = time.time() - t0
+        t_train += dt
+        ce_h.append(ce), gn_h.append(gn), sc_h.append(sc), sk_h.append(sk), dt_h.append(dt)
 
         if not math.isfinite(ce):
             nan_run += 1
@@ -317,6 +321,11 @@ def run(a, key: str, dev: str) -> dict:
         t_eval += time.time() - te
         if not math.isfinite(val_loss):
             div_kind, div_step = "numeric", steps_done
+    val_at_stop = None
+    if div_kind == "recovery":      # 보조 분석(Wortsman 정의 그대로의 민감도)용. 학습 경로는 바뀌지 않는다.
+        te = time.time()
+        val_at_stop = evaluate(model, val, a.eval_seqs, micro, a.T, dev, amp)
+        t_eval += time.time() - te
     snaps.append((steps_done, *snapshot(model, stat_xy, amp)))     # 마지막(또는 중단 시점) 상태
     tail = [c for c in ce_h[-STAG_WIN:] if math.isfinite(c)]
     last500 = float(np.mean(tail)) if tail else None
@@ -345,18 +354,23 @@ def run(a, key: str, dev: str) -> dict:
         **pc,
         "l0": l0, "val_loss": val_loss, "val_curve": curve,
         "diverged": div_kind is not None, "div_kind": div_kind, "div_step": div_step,
+        "val_loss_at_stop": val_at_stop,
         "steps_done": steps_done, "train_last500": last500, "unigram_entropy": H,
         "n_skipped": n_skip, "skip_frac": skip_frac, "precision_flag": skip_frac > 0.01,
+        "min_scale": float(min(sc_h)) if (sc_h and a.precision == "fp16") else None,
         "spikes": spike_counts(ce_h, a.warmup),
         "max_att_logit": _finite_max(att.ravel().tolist()),
+        "att_nonfinite": int((~np.isfinite(att)).sum()),     # 탐색 기록에서 NaN·Inf가 된 (시점, 층) 수
         "max_resid": _finite_max(resid.ravel().tolist()),
         "fp16_range_flag": bool((resid > 1e4).any()),
         "max_logz_abs": _finite_max(outv("logz_absmax").tolist()),
         "final_snapshot": {"att_logit_max": att[-1].tolist(), "resid_max": resid[-1].tolist(),
                            "sink_frac": per_layer("sink_frac")[-1].tolist(), **snaps[-1][2]},
         "train_ms_per_step": 1000 * t_train / max(1, steps_done), "eval_s": t_eval,
+        # 중앙값: compile이 걸리는 첫 step과 양보 모드의 일시정지에 흔들리지 않는 속도
+        "train_ms_per_step_median": 1000 * float(np.median(dt_h[1:])) if len(dt_h) > 1 else None,
         "time_s": time.time() - t_start, "peak_mem_gb": torch.cuda.max_memory_allocated() / 2 ** 30,
-        "data_pos": sampler.pos,
+        "data_pos": sampler.pos, "code_rev": rev,
         "curves": f"curves/{file_name(key)}__{a.tag}.npz",     # 같은 key를 다시 돌려도 덮어쓰지 않게 태그를 붙인다
         "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
     }

@@ -73,19 +73,23 @@ def apply_rope(x, cos, sin):
 
 @torch.no_grad()
 def attention_stats(q, k):
-    """탐색 기록용(설계 §5.4 E1·E3). 학습에는 쓰지 않는다. q·k는 SDPA에 들어가는 것과 같은 값(QK-norm·RoPE 뒤)."""
-    hd, T = q.size(-1), q.size(-2)
-    att = (q.float() @ k.float().transpose(-2, -1)) / math.sqrt(hd)  # (B, H, T, T)
-    causal = torch.ones(T, T, dtype=torch.bool, device=q.device).tril()
-    valid = att.masked_fill(~causal, float("-inf"))
-    p = valid.softmax(-1)
-    first = p[:, :, 1:, 0].mean(dim=(0, 2))                          # head별: 첫 위치를 뺀 질의들이 첫 토큰에 주는 평균 attention
-    return {
-        "att_logit_max": valid.amax().item(),
-        "att_logit_absmax": att.masked_fill(~causal, 0.0).abs().amax().item(),
-        "sink_frac": (first > 0.3).float().mean().item(),            # Gu et al.의 기준 ε = 0.3
-        "first_attn_mean": first.mean().item(),
-    }
+    """탐색 기록용(설계 §5.4 E1·E3). 학습에는 쓰지 않는다. q·k는 SDPA에 들어가는 것과 같은 값(QK-norm·RoPE 뒤).
+    fp16 autocast 안에서 불려도 fp32로 계산한다(autocast는 .float() 입력도 fp16 행렬곱으로 돌려서 logit이
+    8,188을 넘으면 넘쳤다. 2026-12-25 코드 검토). 모델에 NaN이 생기면 sink_frac도 NaN으로 둔다."""
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        hd, T = q.size(-1), q.size(-2)
+        att = (q.float() @ k.float().transpose(-2, -1)) / math.sqrt(hd)  # (B, H, T, T)
+        causal = torch.ones(T, T, dtype=torch.bool, device=q.device).tril()
+        valid = att.masked_fill(~causal, float("-inf"))
+        p = valid.softmax(-1)
+        first = p[:, :, 1:, 0].mean(dim=(0, 2))                      # head별: 첫 위치를 뺀 질의들이 첫 토큰에 주는 평균 attention
+        finite = bool(torch.isfinite(first).all())
+        return {
+            "att_logit_max": valid.amax().item(),
+            "att_logit_absmax": att.masked_fill(~causal, 0.0).abs().amax().item(),
+            "sink_frac": (first > 0.3).float().mean().item() if finite else float("nan"),   # Gu et al.의 기준 ε = 0.3
+            "first_attn_mean": first.mean().item(),
+        }
 
 
 # ----------------------------------------------------------------------------
