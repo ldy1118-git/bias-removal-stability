@@ -5,3 +5,5 @@ data/
 logs/
 ckpt/
 STOP
+logs_lm/
+STOP_LM
