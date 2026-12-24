@@ -46,19 +46,24 @@ PLAN = RES / "queue_plan.jsonl"
 STOP = ROOT / "STOP_LM"
 HOST = "ahnbi3"
 PRIO = {"p1": 1, "p2": 2, "p1f32": 2, "m256": 3, "m512": 4, "m768_qkoff": 5, "m768_qkon": 6, "s1": 7}
+# 경계 보강(refine·seeds)은 학습률 민감도에 쓰지 않으므로 모든 본 실험 격자 뒤, S1 격자 앞에 둔다.
+# S1의 보강은 S1 격자 뒤. (설계 §11, 2026-12-25 재검토: 전에는 그룹 우선순위를 그대로 받아
+# m256·m512 보강이 m768 격자보다 먼저 돌았다)
+REFINE_PRIO = {"m256": 6.1, "m512": 6.2, "m768_qkoff": 6.3, "m768_qkon": 6.4, "s1": 7.5}
 REFINABLE = ("m256", "m512", "m768_qkoff", "m768_qkon", "s1")
 S3, S35 = (0, 1, 2), (3, 4, 5)
 RESULT_GLOB = "results_*_g*_s*.jsonl"
-PAUSE_MAX_S = 2 * 3600      # 일시정지가 이보다 길면 런을 놓아 준다(폭 768 런이 약 1.6시간 이상이라 넉넉하게)
+PAUSE_MAX_S = 2 * 3600      # 일시정지가 이보다 길면 런을 놓아 준다(다른 사용자에게 메모리를 돌려준다). fp32 런은
+                            # 폭 256·512·768에서 약 1.3·2.5~3.1·4.4~5.7시간이라, 놓아 주면 그 진행분은 버린다
 IDLE_EXIT = 10              # 할 일도, 돌거나 잡힌 런도 없는 확인이 이만큼(30초 간격) 이어지면 작업자를 끝낸다
 
 
-def items(group, stage, lrs, seeds, d, qks=(False, True), **extra):
+def items(group, stage, lrs, seeds, d, qks=(False, True), biases=(True, False), **extra):
     """시드 → 학습률 → QK-norm → bias 순서(같은 시드의 bias 짝이 이웃하게). extra로 prio를 덮어쓸 수 있다."""
     for seed in seeds:
         for lr in lrs:
             for qk in qks:
-                for bias in (True, False):
+                for bias in biases:
                     yield {"group": group, "stage": stage, "prio": PRIO[group], "d": d, "qk": qk,
                            "bias": bias, "lr": lr, "seed": seed, **extra}
 
@@ -84,7 +89,10 @@ def make_plan(groups):
     if "m768_qkoff" in groups:
         out += items("m768_qkoff", "grid", GRID, S3, 768, qks=(False,), **M)
     if "m768_qkon" in groups:
-        out += items("m768_qkon", "grid", GRID, S3, 768, qks=(True,), **M)
+        # bias 없음 칸을 먼저 끝낸다: 시간이 모자라 중간에 멈춰도 폭 768의 양성 대조(bias 없음 쪽 ΔQ)는
+        # 계산할 수 있게(설계 §11, 2026-12-25 재검토)
+        out += items("m768_qkon", "grid", GRID, S3, 768, qks=(True,), biases=(False,), **M)
+        out += items("m768_qkon", "grid", GRID, S3, 768, qks=(True,), biases=(True,), **M)
     if "s1" in groups:
         out += items("s1", "grid", GRID, S3, 256, qks=(False,), pos="learned", **M)
     return out
@@ -187,15 +195,17 @@ def refine(fam, plan, res, say):
 
     have = {key_of(i) for i in fi if not i.get("marker")}
 
+    rp = REFINE_PRIO.get(group, PRIO[group] + 0.5)
+
     def mk(stage, lrs, seeds):
         out = []
-        for i in items(group, stage, lrs, seeds, d, qks=(qk,), **extra):
+        for i in items(group, stage, lrs, seeds, d, qks=(qk,), prio=rp, **extra):
             if key_of(i) not in have:
                 have.add(key_of(i))
                 out.append(i)
         return out
 
-    marker = {"group": group, "stage": None, "prio": PRIO[group], "d": d, "qk": qk, "pos": pos,
+    marker = {"group": group, "stage": None, "prio": rp, "d": d, "qk": qk, "pos": pos,
               "precision": prec, "marker": True}
     if "refine" not in stages and done("grid"):
         pts = set()

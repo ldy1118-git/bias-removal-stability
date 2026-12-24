@@ -157,7 +157,11 @@ def cmd_gate(args):
       ② bias 없음 짝(Wortsman 설정이자 본 실험 양성 대조와 같은 칸)
       ③ 문구 그대로: QK-norm 없음 중 하나 이상이 불안정하고 QK-norm 있음 두 런이 모두 발산하지 않음
     판정(2026-12-25, fp32 관문 결과를 보기 전에 정함): ②를 충족한 학습률이 있으면 '통과'(①도 충족).
-    아직 빠진 칸이 있고 ②가 없으면 '결과 부족'. 칸이 다 찼는데 ①만 있으면 '사람 확인', ①도 없으면 '불통'."""
+    아직 빠진 칸이 있고 ②가 없으면 '결과 부족'. 칸이 다 찼는데 ①만 있으면 '사람 확인', ①도 없으면 '불통'.
+    보강(2026-12-25 02시, 재검토 반영, fp32 관문 판정 전): 칸이 다 찼는데 ②는 없고 ③이 있으면 단서를 붙여 '통과'.
+    ③이 있고 ②가 없으면 그 학습률에서 bias 없음 QK-norm 없음만 불안정하지 않은 모양(bias를 빼면 안정해지는 모양,
+    H1을 가장 강하게 지지하는 결과)이다. 이때 본 실험을 열지 않으면 주 질문을 검정할 수 없다. 단서는 OUT['caveat']에
+    남기고, 본 실험의 양성 대조(bias 없음 쪽 ΔQ)가 약할 수 있다는 뜻이다."""
     prec = args.precision
     ix = index([r for r in load() if is_main(r, prec)])
 
@@ -193,18 +197,25 @@ def cmd_gate(args):
             if (any(unstable(c[(b, False)]) for b in (True, False))
                     and not any(c[(b, True)]["diverged"] for b in (True, False))):
                 hit["both_on"].append(lr)
+    basis, caveat = None, None
     if hit["bias_off"]:
-        verdict = "통과"
+        verdict, basis = "통과", "②"
     elif missing:
         verdict = "결과 부족"
+    elif hit["both_on"]:
+        verdict, basis = "통과", "③"
+        caveat = ("bias 없음 짝(②)은 충족하지 않고 ③만 충족: 그 학습률에서 bias 없음 QK-norm 없음이 불안정하지 않았다"
+                  "(bias를 빼면 안정해지는 모양). 본 실험의 양성 대조(bias 없음 쪽 ΔQ)가 약할 수 있다(설계 §11).")
     elif hit["same_bias"]:
         verdict = "사람 확인"
     else:
         verdict = "불통"
-    say(f"\n관문({prec}): {verdict} | ① 같은 bias 수준 {hit['same_bias']} | ② bias 없음 짝 {hit['bias_off']} | "
-        f"③ QK있음 둘 다 {hit['both_on']} | 빠진 칸 {missing}")
-    OUT.update({"precision": prec, "rows": rows, "verdict": verdict, "hits": hit, "missing": missing,
-                "passed": hit["same_bias"]})
+    say(f"\n관문({prec}): {verdict}{f' (근거 {basis})' if basis else ''} | ① 같은 bias 수준 {hit['same_bias']} | "
+        f"② bias 없음 짝 {hit['bias_off']} | ③ QK있음 둘 다 {hit['both_on']} | 빠진 칸 {missing}")
+    if caveat:
+        say(f"단서: {caveat}")
+    OUT.update({"precision": prec, "rows": rows, "verdict": verdict, "basis": basis, "caveat": caveat, "hits": hit,
+                "missing": missing, "passed": hit["same_bias"]})
 
 
 def cmd_p2(_):
