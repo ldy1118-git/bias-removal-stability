@@ -6,7 +6,7 @@ fp32로 보는 fp32 관문(큐 그룹 p1f32와 p2의 fp32 런)을 두었다. 이
   통과      → 본 실험(m256, m512, m768_qkoff, m768_qkon)과 선택 실험 S1을 큐 계획에 추가한다(정밀도 common.MAIN_PRECISION).
   사람 확인·불통 → 아무것도 추가하지 않고 기록만 남긴다.
   결과 부족 → 기다린다.
-큐가 멈춰 있으면 다시 띄운다(최대 3번).
+큐가 멈춰 있으면 다시 띄운다(최대 3번). STOP_LM이 있으면 띄우지 않는다(2026-12-25 재검토 반영).
 
     nohup setsid python code/lm/watch_gate.py > logs_lm/watch_gate_stdout.log 2>&1 < /dev/null &
 """
@@ -68,7 +68,7 @@ def run_gate():
 def main():
     keys = gate_keys()
     log(f"감시 시작: fp32 관문 {len(keys)}칸, 새 결과가 생길 때마다 판정")
-    restarts, last_done, verdict = 0, -1, None
+    restarts, last_done, verdict, stop_logged = 0, -1, None, False
     while True:
         res = q.results()
         done = sum(k in res for k in keys)
@@ -85,12 +85,17 @@ def main():
                 log("판정 출력:\n" + r.stdout)
                 break
         if not queue_alive():
-            if restarts >= 3:       # 계속 실패하는 런이 있으면 끝없이 다시 띄우지 않는다
+            if q.STOP.exists():     # 사람이 멈춘 큐는 다시 띄우지 않는다
+                if not stop_logged:
+                    log(f"STOP_LM 있음({done}/{len(keys)}칸) → 큐를 다시 띄우지 않음")
+                    stop_logged = True
+            elif restarts >= 3:       # 계속 실패하는 런이 있으면 끝없이 다시 띄우지 않는다
                 log(f"큐가 다시 멈춤({done}/{len(keys)}칸), 재시작 {restarts}번 → 감시 중단, 사람이 확인")
                 return
-            restarts += 1
-            log(f"큐가 멈춰 있음({done}/{len(keys)}칸) → 다시 띄움({restarts}번째)")
-            start_queue()
+            else:
+                restarts += 1
+                log(f"큐가 멈춰 있음({done}/{len(keys)}칸) → 다시 띄움({restarts}번째)")
+                start_queue()
         time.sleep(POLL_S)
     if verdict != "통과":
         log(f"fp32 관문 {verdict} → 본 실험을 추가하지 않음(사람이 확인)")
@@ -98,7 +103,7 @@ def main():
     r = subprocess.run([sys.executable, str(ROOT / "code" / "lm" / "queue_lm.py"), "plan", "--groups", MAIN_GROUPS],
                        cwd=ROOT, capture_output=True, text=True)
     log(f"fp32 관문 통과 → 계획 추가: {r.stdout.strip()} {r.stderr.strip()}")
-    if not queue_alive():
+    if not queue_alive() and not q.STOP.exists():
         log("큐가 멈춰 있음 → 다시 띄움")
         start_queue()
     log("감시 끝")

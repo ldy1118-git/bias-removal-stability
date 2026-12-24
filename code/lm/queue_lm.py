@@ -7,6 +7,7 @@
     nohup setsid python code/lm/queue_lm.py run --slots 0,1,2,3 --polite > logs_lm/queue_stdout.log 2>&1 &
     python code/lm/queue_lm.py status
     touch STOP_LM                                            # 지금 런까지만 끝내고 멈춤
+큐가 죽었을 때 다시 띄우는 감시자는 code/lm/supervise_lm.py.
 
 그룹(우선순위 순): p1(fp16 관문 16런) → p2(fp32 확인 6런 + 비교할 fp16 2런)·p1f32(fp32 관문, 설계 §11)
                   → m256 → m512 → m768_qkoff → m768_qkon (시간이 모자랄 때의 순서, 설계 §7) → s1(선택 실험)
@@ -23,19 +24,28 @@
 - 끝난 key(오류 없는 것)와 지금 도는 train.py의 key는 건너뛰므로, 큐를 다시 띄우면 이어서 돈다.
 - 양보 모드: 자기 GPU를 쓸 수 있을 때만 런을 잡는다. 돌다가 다른 사용자가 GPU를 쓰면 일시정지하고,
   일시정지가 2시간을 넘으면 런을 놓아 준다(다른 GPU에서 다시 돈다). 큐는 한 번에 하나만 뜬다(잠금 파일).
+- 종료: 할 일(이 큐가 돌리는 런, 큐 밖에서 도는 우리 train.py, 제외되지 않은 결과 없는 계획 key)이 30분 동안
+  없으면 모든 작업자가 함께 끝난다. SIGTERM·SIGINT를 받으면 일시정지해 둔 런을 놓아 주고 끝난다(일시정지하지
+  않은 train.py는 별도 세션이라 끝까지 돈다). 시작할 때는 일시정지된 채 남은 우리 train.py를 처리한다.
+- 실패: 실패한 GPU에는 같은 key를 다시 주지 않는다. 서로 다른 GPU 두 곳에서 실패했거나 모두 4번 실패한 key는
+  이번 큐에서 제외한다(큐를 다시 띄우면 풀린다). 한 작업자가 3번 연달아 실패하면 30분 쉰다.
 """
 from __future__ import annotations
 
 import argparse
 import glob
 import json
+import math
 import os
+import re
 import signal
+import statistics
 import subprocess
 import sys
 import threading
 import time
-from collections import defaultdict
+import traceback
+from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -55,7 +65,12 @@ S3, S35 = (0, 1, 2), (3, 4, 5)
 RESULT_GLOB = "results_*_g*_s*.jsonl"
 PAUSE_MAX_S = 2 * 3600      # 일시정지가 이보다 길면 런을 놓아 준다(다른 사용자에게 메모리를 돌려준다). fp32 런은
                             # 폭 256·512·768에서 약 1.3·2.5~3.1·4.4~5.7시간이라, 놓아 주면 그 진행분은 버린다
-IDLE_EXIT = 10              # 할 일도, 돌거나 잡힌 런도 없는 확인이 이만큼(30초 간격) 이어지면 작업자를 끝낸다
+IDLE_EXIT_S = 30 * 60       # 할 일이 이만큼 없으면 큐 전체가 끝난다. 감시 스크립트의 확인 간격(300초)보다 넉넉히 길게
+FAIL_GPUS, FAIL_MAX = 2, 4  # 서로 다른 GPU 두 곳에서 실패했거나 모두 4번 실패한 key는 이번 큐에서 제외한다
+CONSEC_FAIL = 3             # 한 작업자가 이만큼 연달아 실패하면 CONSEC_REST_S 쉰다(같은 원인으로 계획을 태우지 않게)
+CONSEC_REST_S = 30 * 60
+OWN_WARN_S = 6 * 3600       # 큐 밖 우리 프로세스 때문에 한 GPU를 이보다 오래 기다리면 경고(가장 긴 런보다 길게)
+RETRY = "retry"             # next_job: 도는 train.py를 확인하지 못해 이번에는 런을 잡지 않음
 
 
 def items(group, stage, lrs, seeds, d, qks=(False, True), biases=(True, False), **extra):
@@ -114,13 +129,14 @@ def cli_of(i, tag):
 def read_jsonl(pattern):
     out = []
     for f in sorted(glob.glob(str(pattern))):
-        for line in open(f, encoding="utf-8"):
-            try:
-                r = json.loads(line)
-            except Exception:
-                continue
-            if "key" in r and "error" not in r:
-                out.append(r)
+        with open(f, encoding="utf-8", errors="replace") as fh:     # 다중 바이트 문자가 잘린 줄이 있어도 멈추지 않게
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(r, dict) and "key" in r and "error" not in r:
+                    out.append(r)
     return out
 
 
@@ -129,7 +145,21 @@ def results():
 
 
 def read_plan():
-    return [json.loads(l) for l in open(PLAN, encoding="utf-8") if l.strip()] if PLAN.exists() else []
+    """계획 항목. 해석되지 않는 줄(다른 프로세스가 덧붙이는 중인 마지막 줄 등)은 건너뛴다."""
+    if not PLAN.exists():
+        return []
+    out = []
+    with open(PLAN, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                i = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(i, dict):
+                out.append(i)
+    return out
 
 
 def append_plan(new):
@@ -142,12 +172,14 @@ def append_plan(new):
 ME = os.environ.get("USER", "")
 
 
-def alive_keys() -> set:
-    """지금 도는 우리 train.py의 key. 큐를 다시 띄웠을 때 살아남은 런을 또 돌리지 않으려고 쓴다."""
+def alive_keys() -> set | None:
+    """지금 도는 우리 train.py의 key. 큐를 다시 띄웠을 때 살아남은 런을 또 돌리지 않으려고 쓴다.
+    ps가 실패하면 None(빈 집합으로 보면 큐 밖에서 도는 런을 중복으로 돌릴 수 있다)."""
     try:
-        out = subprocess.run(["ps", "-u", ME, "-o", "args="], capture_output=True, text=True, timeout=30).stdout
+        out = subprocess.run(["ps", "-u", ME, "-o", "args="], capture_output=True, text=True, errors="replace",
+                             timeout=30).stdout     # 다른 프로세스 명령줄의 깨진 바이트로 실패하지 않게
     except Exception:
-        return set()
+        return None
     keys = set()
     for line in out.splitlines():
         if "code/lm/train.py" not in line:
@@ -234,6 +266,20 @@ def refine(fam, plan, res, say):
     return []
 
 
+def pending_keys(plan, res) -> set:
+    """결과 없는 계획 key(표식 제외)."""
+    return {key_of(i) for i in plan if not i.get("marker")} - set(res)
+
+
+def unrefined(plan) -> dict:
+    """경계 보강의 마지막 단계(seeds, 항목이나 표식)가 계획에 아직 없는 본 실험 묶음 → 없는 단계."""
+    st = defaultdict(set)
+    for i in plan:
+        if i.get("group") in REFINABLE:
+            st[family(i)].add(i.get("stage"))
+    return {fam: ("seeds" if "refine" in s else "refine·seeds") for fam, s in st.items() if "seeds" not in s}
+
+
 # ----------------------------------------------------------------------------
 def cmd_plan(a):
     old = read_plan()
@@ -251,10 +297,20 @@ def cmd_plan(a):
     print(f"계획: 기존 {len(old)} + 새로 {len(new)} = {len(old) + len(new)}")
 
 
+def prec_width(key):
+    """key의 (정밀도, 폭). 예: gpt|d=256|...|fp32 → ("fp32", 256)"""
+    t = key.split("|")
+    try:
+        return t[8], int(t[1].split("=")[1])
+    except (IndexError, ValueError):
+        return None
+
+
 def cmd_status(_):
     res = results()
+    plan = read_plan()
     by = defaultdict(lambda: [0, 0, 0])
-    for i in read_plan():
+    for i in plan:
         if i.get("marker"):
             continue
         k = (i["prio"], i["group"], i["stage"], i.get("precision", "fp16"))
@@ -268,7 +324,42 @@ def cmd_status(_):
         print(f"{p} {g:<11} {s:<6} {pr} | {d:>4} / {t:<4} | {dv}")
         tot[0] += d
         tot[1] += t
-    print(f"합계 {tot[0]} / {tot[1]} | 지금 도는 train.py {len(alive_keys())}개")
+    alive = alive_keys()
+    n_alive = "확인 실패" if alive is None else f"{len(alive)}개"
+    print(f"합계 {tot[0]} / {tot[1]} | 지금 도는 train.py {n_alive}")
+
+    # 런 시간 추정: 결과마다 step 시간(train_ms_per_step_median, 없으면 train_ms_per_step)의 (정밀도, 폭)별 중앙값
+    ms = defaultdict(list)
+    for k, r in res.items():
+        v = r.get("train_ms_per_step_median")
+        if v is None:
+            v = r.get("train_ms_per_step")
+        pw = prec_width(k)
+        if pw and isinstance(v, (int, float)) and math.isfinite(v) and v > 0:
+            ms[pw].append(float(v))
+    med = {pw: statistics.median(v) for pw, v in ms.items()}
+    print(f"\n정밀도 폭 | 결과 수 | step 시간 중앙값 | 런당 시간 추정(× {STEPS} step, 평가 시간 빼고)")
+    for pw in sorted(med):
+        print(f"{pw[0]} {pw[1]:>4} | {len(ms[pw]):>7} | {med[pw]:10.1f}ms | {med[pw] * STEPS / 3.6e6:.2f}시간")
+    if not med:
+        print("측정 없음")
+    left = {}
+    for i in plan:
+        if not i.get("marker") and key_of(i) not in res:
+            left[key_of(i)] = (i.get("precision", "fp16"), i["d"])
+    hours, nom = 0.0, Counter()
+    for pw in left.values():
+        if pw in med:
+            hours += med[pw] * STEPS / 3.6e6
+        else:
+            nom[pw] += 1
+    n_meas = len(left) - sum(nom.values())
+    est = []
+    if n_meas:
+        est.append(f"{hours:.1f}시간({n_meas}런)")
+    if nom:
+        est.append("측정 없음 " + ", ".join(f"{p} 폭 {d} {n}런" for (p, d), n in sorted(nom.items())))
+    print(f"남은 계획 런 {len(left)}개(지금 도는 런 포함) | 남은 GPU시간 추정: {' + '.join(est) if est else '0시간'}")
 
 
 def gpu_state(gpu, exclude=frozenset()):
@@ -283,7 +374,8 @@ def gpu_state(gpu, exclude=frozenset()):
             if not f or f[0].startswith("#") or len(f) < 4 or "C" not in f[2] or not f[1].isdigit():
                 continue
             pid, sm = f[1], f[3]
-            user = subprocess.run(["ps", "-o", "user=", "-p", pid], capture_output=True, text=True).stdout.strip()
+            user = subprocess.run(["ps", "-o", "user=", "-p", pid], capture_output=True, text=True,
+                                  timeout=30).stdout.strip()
             if user == ME:
                 own |= int(pid) not in exclude
             elif user and sm != "-" and int(sm) >= 10:
@@ -293,7 +385,8 @@ def gpu_state(gpu, exclude=frozenset()):
         for pid in apps:
             if not pid.isdigit():       # 프로세스가 없을 때 안내 문구가 나오는 드라이버가 있어도 무시한다
                 continue
-            user = subprocess.run(["ps", "-o", "user=", "-p", pid], capture_output=True, text=True).stdout.strip()
+            user = subprocess.run(["ps", "-o", "user=", "-p", pid], capture_output=True, text=True,
+                                  timeout=30).stdout.strip()
             if user == ME and int(pid) not in exclude:
                 own = True
         mem = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits",
@@ -304,22 +397,24 @@ def gpu_state(gpu, exclude=frozenset()):
     return busy, own, free
 
 
-def watch_polite(pr, gpu, tag, a, say):
+def watch_polite(pr, gpu, tag, a, say, paused=None):
     """30초마다 확인. 다른 사용자가 GPU를 쓰기 시작하면 일시정지(SIGSTOP), 5분 연속 조용하면 재개(SIGCONT).
     남은 메모리가 두 번 연속 바닥이거나 일시정지가 PAUSE_MAX_S를 넘으면 우리 런을 끝낸다(나중에 다시 돈다).
-    GPU 상태 확인이 실패한 때는 아무것도 하지 않는다."""
+    일시정지 상한은 GPU 상태 확인이 실패해도 지킨다. 그 밖에 확인이 실패한 때는 아무것도 하지 않는다.
+    paused: 일시정지해 둔 런을 적는 공유 dict(pgid → tag). 큐가 종료 신호를 받으면 이것을 보고 놓아 준다."""
+    if paused is None:
+        paused = {}
     hot = quiet = low = 0
     stopped, t_stop = False, 0.0
     while pr.poll() is None:
         time.sleep(30)
         st = gpu_state(gpu, exclude={pr.pid})
-        if st is None:
-            continue
-        busy_other, _, free = st
-        low = low + 1 if free < a.kill_free_gb else 0
         too_long = stopped and time.time() - t_stop > PAUSE_MAX_S
-        if low >= 2 or too_long:
-            why = f"남은 메모리 {free:.1f}GB" if low >= 2 else f"일시정지 {PAUSE_MAX_S // 3600}시간 넘음"
+        if st is not None:
+            low = low + 1 if st[2] < a.kill_free_gb else 0
+        mem_low = st is not None and low >= 2
+        if mem_low or too_long:
+            why = f"남은 메모리 {st[2]:.1f}GB" if mem_low else f"일시정지 {PAUSE_MAX_S // 3600}시간 넘음"
             say(f"[yield] {tag} {why} → 우리 런 중단(다시 돈다)")
             try:
                 if stopped:
@@ -327,18 +422,71 @@ def watch_polite(pr, gpu, tag, a, say):
                 os.killpg(pr.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            paused.pop(pr.pid, None)
             return True
+        if st is None:
+            continue
+        busy_other = st[0]
         hot = hot + 1 if busy_other else 0
         quiet = quiet + 1 if not busy_other else 0
-        if not stopped and hot >= 2:
-            os.killpg(pr.pid, signal.SIGSTOP)
-            stopped, t_stop = True, time.time()
-            say(f"[pause] {tag} 다른 사용자가 GPU {gpu} 사용 시작 → 일시정지")
-        elif stopped and quiet >= 10:
-            os.killpg(pr.pid, signal.SIGCONT)
-            stopped = False
-            say(f"[resume] {tag} 5분간 조용함 → 재개")
+        try:
+            if not stopped and hot >= 2:
+                paused[pr.pid] = tag        # 먼저 적는다(그 사이에 종료 신호가 와도 놓치지 않게)
+                os.killpg(pr.pid, signal.SIGSTOP)
+                stopped, t_stop = True, time.time()
+                say(f"[pause] {tag} 다른 사용자가 GPU {gpu} 사용 시작 → 일시정지")
+            elif stopped and quiet >= 10:
+                os.killpg(pr.pid, signal.SIGCONT)
+                paused.pop(pr.pid, None)
+                stopped = False
+                say(f"[resume] {tag} 5분간 조용함 → 재개")
+        except ProcessLookupError:      # 그 사이에 런이 끝났다(다음 확인에서 빠져나간다)
+            paused.pop(pr.pid, None)
+    paused.pop(pr.pid, None)
     return False
+
+
+def release_paused_orphans(say):
+    """큐 시작 때: 일시정지(SIGSTOP)된 채 남은 우리 train.py(큐가 죽거나 교체될 때 남는다)를 처리한다. 그대로 두면 새 큐는
+    그 GPU를 큐 밖 우리 프로세스로 보고 계속 기다리고, 그 key는 도는 것으로 보여 다시 돌지 않는다.
+    태그의 GPU에서 다른 사용자가 계산 중이거나 확인이 안 되면 재개 뒤 끝내고(나중에 다시 돈다), 아니면 재개만 한다."""
+    try:
+        out = subprocess.run(["ps", "-u", ME, "-o", "pid=,pgid=,stat=,args="], capture_output=True, text=True,
+                             errors="replace", timeout=30).stdout
+    except Exception as e:
+        say(f"[orphan] ps 실패 {e!r} → 일시정지된 런을 확인하지 못함")
+        return
+    groups = {}
+    for line in out.splitlines():
+        f = line.split(None, 3)
+        if len(f) < 4 or "code/lm/train.py" not in f[3] or "T" not in f[2]:
+            continue
+        try:
+            pid, pgid = int(f[0]), int(f[1])
+        except ValueError:
+            continue
+        groups.setdefault(pgid, [set(), f[3]])[0].add(pid)
+    for pgid, (pids, args) in sorted(groups.items()):
+        t = args.split()
+        tag = t[t.index("--tag") + 1] if "--tag" in t[:-1] else None
+        m = re.search(r"_g(\d+)_s\d+$", tag or "")
+        st = gpu_state(int(m.group(1)), exclude=frozenset(pids)) if m else None
+        release = st is None or st[0]
+        try:
+            os.killpg(pgid, signal.SIGCONT)
+            if release:
+                os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            continue
+        if m is None:
+            why = "태그에서 GPU를 못 읽음 → 재개 뒤 끝냄(나중에 다시 돈다)"
+        elif st is None:
+            why = f"GPU {m.group(1)} 상태 확인 실패 → 재개 뒤 끝냄(나중에 다시 돈다)"
+        elif st[0]:
+            why = f"GPU {m.group(1)}에서 다른 사용자가 계산 중 → 재개 뒤 끝냄(나중에 다시 돈다)"
+        else:
+            why = "재개(큐 밖 런으로 끝까지 돈다)"
+        say(f"[orphan] 일시정지된 채 남은 런 pgid {pgid} {tag}: {why}")
 
 
 def cmd_run(a):
@@ -352,11 +500,26 @@ def cmd_run(a):
         sys.exit("다른 큐가 이미 돌고 있다(results_lm/queue.lock)")
     slots = [int(x) for x in a.slots.split(",")]
     lock, running, failed, mine = threading.Lock(), set(), {}, set()
+    paused = {}                 # 일시정지해 둔 런: pgid → 태그. 종료 신호를 받으면 놓아 준다
+    own_wait = {}               # GPU → [큐 밖 우리 프로세스 때문에 기다리기 시작한 시각, 경고했나]
+    stop_all = threading.Event()
+    last_busy = [time.time()]   # 마지막으로 할 일이 있었던 시각(모든 작업자가 함께 본다)
     log = open(LOGS / f"{HOST}_queue.log", "a", encoding="utf-8")
+    log_lock = threading.RLock()
 
     def say(msg):
-        log.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
-        log.flush()
+        with log_lock:
+            log.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
+            log.flush()
+
+    def excluded(k):
+        f = failed.get(k)
+        return f is not None and (len(f["gpus"]) >= FAIL_GPUS or f["n"] >= FAIL_MAX)
+
+    def gpu_ok(k, gpu):
+        # 실패한 GPU에는 그 key를 주지 않는다. 큐의 GPU 모두에서 실패했으면(GPU가 하나뿐인 큐) 그대로 준다
+        f = failed.get(k)
+        return f is None or gpu not in f["gpus"] or set(slots) <= f["gpus"]
 
     def auto(plan, res):
         new = []
@@ -367,68 +530,215 @@ def cmd_run(a):
             append_plan(new)
         return plan + new
 
-    def next_job():
+    def has_work():
+        """할 일이 있나: 이 큐가 돌리는 런, 큐 밖에서 도는 우리 train.py(확인이 안 되면 있다고 본다),
+        제외되지 않은 결과 없는 계획 key. 격자가 끝나면 보강 런이 생기므로 auto도 부른다.
+        할 일이 없는 상태가 IDLE_EXIT_S를 넘으면 stop_all을 세운다."""
         with lock:
             res = results()
             plan = auto(read_plan(), res)
             alive = alive_keys()
+            work = (bool(running) or alive is None or bool(alive)
+                    or any(not excluded(k) for k in pending_keys(plan, res)))
+            now = time.time()
+            if work:
+                last_busy[0] = now
+            elif now - last_busy[0] > IDLE_EXIT_S and not stop_all.is_set():
+                stop_all.set()
+                say(f"[queue] 할 일 없음 {IDLE_EXIT_S // 60}분 → 종료")
+            return work
+
+    def next_job(gpu):
+        """이 GPU가 돌릴 (항목, key). 없으면 (None, None), 도는 train.py를 확인하지 못하면 (RETRY, None)."""
+        with lock:
+            res = results()
+            plan = auto(read_plan(), res)
+            alive = alive_keys()
+            if alive is None:       # 큐 밖에서 도는 런을 모르면 중복으로 돌릴 수 있어서 잡지 않는다
+                return RETRY, None
             pend = [(i["prio"], n, i) for n, i in enumerate(plan) if not i.get("marker")]
             for _, _, i in sorted(pend, key=lambda t: (t[0], t[1])):
                 k = key_of(i)
-                if k not in res and k not in running and k not in alive and failed.get(k, 0) < 2:
+                if k not in res and k not in running and k not in alive and not excluded(k) and gpu_ok(k, gpu):
                     running.add(k)
+                    last_busy[0] = time.time()
                     return i, k
         return None, None
 
+    def summary(why):
+        """끝날 때 요약: 결과 없는 계획 key 수, 이번 큐에서 제외된 key, 보강이 아직 없는 본 실험 묶음."""
+        res = results()
+        plan = read_plan()
+        pend = pending_keys(plan, res)
+        ex = sorted(k for k in pend if excluded(k))
+        say(f"[summary] {why}: 결과 없는 계획 key {len(pend)}개, 이번 큐에서 제외된 key {len(ex)}개")
+        for k in ex[:20]:
+            say(f"[summary] 제외: {k} (실패 {failed[k]['n']}번, GPU {sorted(failed[k]['gpus'])})")
+        if len(ex) > 20:
+            say(f"[summary] 제외된 key {len(ex) - 20}개 더 있음")
+        for fam, miss in sorted(unrefined(plan).items(), key=str):
+            say(f"[summary] 보강 전 묶음: {fam} ({miss} 없음)")
+
+    def on_signal(signum, frame):
+        """종료 신호: 일시정지해 둔 런은 재개 뒤 끝내고(나중에 다시 돈다), 요약을 남기고 바로 끝난다.
+        일시정지하지 않은 train.py는 별도 세션이라 건드리지 않는다(큐 밖 런으로 끝까지 돈다)."""
+        try:
+            for pgid, t in list(paused.items()):
+                try:
+                    os.killpg(pgid, signal.SIGCONT)
+                    os.killpg(pgid, signal.SIGTERM)
+                    say(f"[signal] {t} 일시정지해 둔 런 놓아 줌(SIGCONT 뒤 SIGTERM, 나중에 다시 돈다)")
+                except OSError:
+                    pass
+            got = lock.acquire(timeout=10)      # 작업자가 잠금을 쥐고 있으면 잠시 기다린다(못 얻어도 요약은 남긴다)
+            try:
+                summary("종료 신호")
+            except Exception as e:
+                say(f"[summary] 요약 실패 {e!r}")
+            finally:
+                if got:
+                    lock.release()
+            say(f"[queue] 종료 신호로 끝남(신호 {signum})")
+        finally:
+            os._exit(0)
+
+    def stop_file():
+        try:
+            return STOP.exists()
+        except OSError:         # 파일 시스템 오류 한 번으로 작업자를 잃지 않는다
+            return False
+
+    def rest(sec):
+        """sec초 쉰다(30초마다 STOP_LM과 큐 종료를 확인)."""
+        end = time.time() + sec
+        while time.time() < end and not stop_file() and not stop_all.is_set():
+            time.sleep(30)
+
+    def note_own_wait(gpu, tag, st):
+        """큐 밖 우리 프로세스 때문에 한 GPU를 OWN_WARN_S 넘게 기다리면 한 번 경고한다(멈춘 채 남은 런일 수 있다)."""
+        if st is None:
+            return
+        with lock:
+            if not st[1]:
+                own_wait.pop(gpu, None)
+                return
+            w = own_wait.setdefault(gpu, [time.time(), False])
+            if not w[1] and time.time() - w[0] > OWN_WARN_S:
+                w[1] = True
+                say(f"[warn] {tag} 큐 밖 우리 프로세스 때문에 GPU {gpu} 대기 {OWN_WARN_S // 3600}시간 넘음"
+                    "(멈춘 채 남은 런인지 사람이 확인)")
+
     def worker(gpu, sid):
         tag = f"{HOST}_g{gpu}_s{sid}"
-        idle = waited = 0
-        while not STOP.exists():
-            if a.polite:        # 자기 GPU를 쓸 수 있을 때만 런을 잡는다(잡은 채 기다리면 다른 GPU가 못 돌린다)
-                with lock:
-                    ex = frozenset(mine)
-                st = gpu_state(gpu, exclude=ex)
-                if st is None or st[0] or st[1] or st[2] < a.min_free_gb:
-                    if waited % 20 == 0:
-                        say(f"[wait] {tag} (다른 사용자 계산, 큐 밖 우리 프로세스, 남은 GB) = {st}")
-                    waited += 1
-                    time.sleep(60)
-                    continue
-                waited = 0
-            item, k = next_job()
-            if item is None:
-                with lock:
-                    busy = bool(running)
-                idle = 0 if busy else idle + 1
-                if idle >= IDLE_EXIT:
+        waited = retried = consec = 0
+        last_err = [None, 0.0]
+        why = "예외로 끝남"
+        try:
+            while True:
+                if stop_file():
+                    why = "STOP_LM 있음 → 끝남"
                     break
-                time.sleep(30)      # 다른 슬롯의 런이 끝나면 보강 런이 생길 수 있다
-                continue
-            idle = 0
-            # torch.compile 작업자는 기본이 런마다 최대 32개라 공용 서버에서는 8개로 줄인다
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), OMP_NUM_THREADS="4", MKL_NUM_THREADS="4",
-                       TORCHINDUCTOR_COMPILE_THREADS="8")
-            t0 = time.time()
-            with lock:
-                say(f"[start] {tag} {item['group']}/{item['stage']} {k}")
-            preempted = False
-            with open(LOGS / f"{tag}.log", "a", encoding="utf-8") as out:
-                pr = subprocess.Popen([sys.executable, str(ROOT / "code" / "lm" / "train.py"), *cli_of(item, tag)],
-                                      env=env, stdout=out, stderr=out, start_new_session=True)
-                with lock:
-                    mine.add(pr.pid)
-                if a.polite:
-                    preempted = watch_polite(pr, gpu, tag, a, say)
-                rc = pr.wait()
-            with lock:
-                mine.discard(pr.pid)
-                running.discard(k)
-                if rc != 0 and not preempted:
-                    failed[k] = failed.get(k, 0) + 1
-                say(f"[end rc={rc}{' 양보로 중단' if preempted else ''} {time.time() - t0:.0f}s] {tag} {k}")
-            if rc != 0:
-                time.sleep(30)      # 같은 오류로 계획을 연달아 태우지 않도록
+                if stop_all.is_set():
+                    why = f"큐에 할 일 없음 {IDLE_EXIT_S // 60}분 → 끝남"
+                    break
+                k = pid = None
+                try:
+                    if not has_work():
+                        time.sleep(30)      # 런이 끝나거나 감시 스크립트가 계획을 넣으면 할 일이 생긴다
+                        continue
+                    if a.polite:        # 자기 GPU를 쓸 수 있을 때만 런을 잡는다(잡은 채 기다리면 다른 GPU가 못 돌린다)
+                        with lock:
+                            ex = frozenset(mine)
+                        st = gpu_state(gpu, exclude=ex)
+                        note_own_wait(gpu, tag, st)
+                        if st is None or st[0] or st[1] or st[2] < a.min_free_gb:
+                            if waited % 20 == 0:
+                                say(f"[wait] {tag} (다른 사용자 계산, 큐 밖 우리 프로세스, 남은 GB) = {st}")
+                            waited += 1
+                            time.sleep(60)
+                            continue
+                        waited = 0
+                    item, k = next_job(gpu)
+                    if item is RETRY:
+                        if retried % 20 == 0:
+                            say(f"[wait] {tag} 도는 train.py 확인(ps) 실패 → 런을 잡지 않고 60초 뒤 다시")
+                        retried += 1
+                        time.sleep(60)
+                        continue
+                    retried = 0
+                    if item is None:
+                        time.sleep(30)      # 남은 key를 다른 슬롯이 돌리는 중이거나 이 GPU에서 실패한 key뿐
+                        continue
+                    # torch.compile 작업자는 기본이 런마다 최대 32개라 공용 서버에서는 8개로 줄인다
+                    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), OMP_NUM_THREADS="4", MKL_NUM_THREADS="4",
+                               TORCHINDUCTOR_COMPILE_THREADS="8")
+                    t0 = time.time()
+                    say(f"[start] {tag} {item['group']}/{item['stage']} {k}")
+                    preempted = False
+                    with open(LOGS / f"{tag}.log", "a", encoding="utf-8") as out:
+                        pr = subprocess.Popen([sys.executable, str(ROOT / "code" / "lm" / "train.py"),
+                                               *cli_of(item, tag)],
+                                              env=env, stdout=out, stderr=out, start_new_session=True)
+                        pid = pr.pid
+                        with lock:
+                            mine.add(pid)
+                        if a.polite:
+                            preempted = watch_polite(pr, gpu, tag, a, say, paused)
+                        rc = pr.wait()
+                    fail = rc != 0 and not preempted
+                    with lock:
+                        mine.discard(pid)
+                        running.discard(k)
+                        paused.pop(pid, None)
+                        last_busy[0] = time.time()      # 30분은 마지막 런이 끝난 때부터 센다
+                        note, newly = "", False
+                        if fail:
+                            was = excluded(k)
+                            f = failed.setdefault(k, {"gpus": set(), "n": 0})
+                            f["gpus"].add(gpu)
+                            f["n"] += 1
+                            newly = not was and excluded(k)
+                            note = f" 실패 {f['n']}번째, 실패한 GPU {sorted(f['gpus'])}"
+                        say(f"[end rc={rc}{' 양보로 중단' if preempted else ''}{note} {time.time() - t0:.0f}s] {tag} {k}")
+                        if newly:
+                            say(f"[exclude] {k} 실패 {f['n']}번(GPU {sorted(f['gpus'])}) → 이번 큐에서 다시 돌리지 않음")
+                    k = pid = None
+                    consec = consec + 1 if fail else 0
+                    if rc != 0:
+                        time.sleep(30)      # 같은 오류로 계획을 연달아 태우지 않도록
+                    if consec >= CONSEC_FAIL:
+                        say(f"[warn] {tag} 연속 실패 {consec}번 → {CONSEC_REST_S // 60}분 쉼")
+                        consec = 0
+                        rest(CONSEC_REST_S)
+                except Exception as e:
+                    # 작업자를 잃지 않는다. 잡은 key와 띄운 pid를 정리하고 60초 뒤 다시 돈다. train.py가 아직 돌면
+                    # gpu_state가 큐 밖 우리 프로세스로 보고 기다리고, alive_keys가 중복을 막는다
+                    try:
+                        with lock:
+                            if k is not None:
+                                running.discard(k)
+                            if pid is not None:
+                                mine.discard(pid)
+                                if paused.pop(pid, None) is not None:   # 일시정지한 채 두면 아무도 재개하지 않는다
+                                    for s in (signal.SIGCONT, signal.SIGTERM):
+                                        try:
+                                            os.killpg(pid, s)
+                                        except OSError:
+                                            pass
+                        now = time.time()
+                        if repr(e) != last_err[0] or now - last_err[1] >= 600:     # 같은 오류는 10분에 한 번만
+                            last_err[:] = [repr(e), now]
+                            tb = " | ".join(traceback.format_exc().strip().splitlines()[-3:])
+                            say(f"[error] {tag} {e!r} | {tb}")
+                    except Exception:
+                        pass
+                    time.sleep(60)
+        finally:
+            say(f"[exit] {tag} {why}")
 
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, on_signal)
+    release_paused_orphans(say)
     ths = []
     per = defaultdict(int)
     for gpu in slots:
@@ -440,6 +750,13 @@ def cmd_run(a):
     for t in ths:
         t.join()
     with lock:
+        if STOP.exists():
+            why = "STOP_LM"
+        elif stop_all.is_set():
+            why = "할 일 없음"
+        else:
+            why = "작업자 종료"
+        summary(why)
         say("[queue] 모든 슬롯 종료")
     lockf.close()
 

@@ -38,17 +38,19 @@ MAIN_CFG = {"warmup": 500, "lr_min": 1e-5, "wd": 1e-4, "zloss": 1e-4, "clip": 1.
             "eval_seqs": 8192, "curve_seqs": 1024, "compile": MAIN_COMPILE}
 
 
-def micro_for(d: int, precision: str) -> int:
-    return MICRO[precision].get(d, BATCH)
+def micro_for(d: int, precision: str, batch: int = BATCH) -> int:
+    """MICRO 표의 값. 표에 없는 폭이면 batch, 표의 값이 batch보다 크면 batch(그래디언트 누적 없음)."""
+    return min(MICRO[precision].get(d, batch), batch)
 
 
 def code_rev() -> str:
-    """학습 계산에 쓰이는 코드(common·data·model·train)의 내용 해시 앞 12자리. 결과마다 남겨 코드가 바뀐 런을 가린다."""
+    """학습 계산에 쓰이는 코드(common·data·model·train)의 내용 해시 앞 12자리. 결과마다 남겨 코드가 바뀐 런을 가린다.
+    줄바꿈을 LF로 맞춘 뒤 해시(작업 트리의 줄바꿈과 상관없이 git 내용으로 재현된다)."""
     import hashlib
     h = hashlib.sha1()
     here = Path(__file__).resolve().parent
     for n in ("common.py", "data.py", "model.py", "train.py"):
-        h.update((here / n).read_bytes())
+        h.update((here / n).read_bytes().replace(b"\r\n", b"\n"))
     return h.hexdigest()[:12]
 
 

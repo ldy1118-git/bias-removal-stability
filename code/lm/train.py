@@ -6,7 +6,8 @@ nanoGPT(Andrej Karpathy, MIT License)의 train.py 흐름을 바탕으로 설계�
     python code/lm/train.py --d 256 --bias off --qk off --lr 0.01 --seed 0
 결과:
     results_lm/results_<tag>.jsonl   한 런 한 줄(key, 설정, ℓ0, 최종 검증 loss, 발산 판정, 요약)
-    results_lm/curves/<key>.npz      step별 훈련 loss·그래디언트 노름·loss scale, 검증 곡선, 탐색 기록(§5.4)
+    results_lm/curves/<key>.npz      step별 훈련 loss·그래디언트 노름·loss scale, 검증 곡선, 탐색 기록(§5.4)과
+                                     파라미터별 L2 노름(§13.3)
 체크포인트는 저장하지 않는다.
 """
 from __future__ import annotations
@@ -55,7 +56,8 @@ def parse(argv=None):
     ap.add_argument("--warmup", type=int, default=500)
     ap.add_argument("--lr-min", type=float, default=1e-5)
     ap.add_argument("--batch", type=int, default=64, help="실효 배치(시퀀스 수)")
-    ap.add_argument("--micro", type=int, default=0, help="마이크로 배치. 0이면 common.MICRO의 정밀도·크기별 값")
+    ap.add_argument("--micro", type=int, default=0,
+                    help="마이크로 배치. 0이면 common.MICRO의 정밀도·크기별 값(표에 없거나 배치보다 크면 배치)")
     ap.add_argument("--T", type=int, default=512)
     ap.add_argument("--wd", type=float, default=1e-4, help="독립 weight decay. PyTorch에는 wd/lr로 넘긴다")
     ap.add_argument("--zloss", type=float, default=1e-4)
@@ -83,7 +85,7 @@ def key_of(a) -> str:
 
 
 def micro_of(a) -> int:
-    m = a.micro or micro_for(a.d, a.precision)
+    m = a.micro or micro_for(a.d, a.precision, a.batch)
     if a.batch % m:
         raise ValueError(f"배치 {a.batch}가 마이크로 배치 {m}로 나눠지지 않는다")
     return m
@@ -196,6 +198,14 @@ def snapshot(model, xy, amp):
     return rows, out
 
 
+@torch.no_grad()
+def param_norms(model) -> np.ndarray:
+    """파라미터마다 L2 노름(fp32, named_parameters 순서). 탐색 기록용(설계 §13.3)이고 학습에는 쓰지 않는다.
+    난수를 쓰지 않고 파라미터를 바꾸지 않는다. 장치 동기화는 마지막 .cpu() 한 번이다."""
+    return torch.stack([torch.linalg.vector_norm(p.detach(), dtype=torch.float32)
+                        for _, p in model.named_parameters()]).cpu().numpy()
+
+
 def spike_counts(ce, warmup: int) -> dict:
     """워밍업 뒤, 훈련 loss가 직전 50 step 중앙값의 k배를 넘은 횟수(설계 §5.3)."""
     a = np.asarray(ce, dtype=np.float64)
@@ -247,6 +257,7 @@ def run(a, key: str, dev: str) -> dict:
         raise RuntimeError(f"파라미터 수가 계산과 다르다: {pc} 대 ({exp_total}, {exp_bias})")
     if a.bias == "off" and any(n.endswith(".bias") for n, _ in model.named_parameters()):
         raise RuntimeError("bias 없음 모델에 bias·β 파라미터가 있다")
+    pn_names = [n for n, _ in model.named_parameters()]    # param_norms와 같은 순서. compile한 fwd가 아니라 model에서 읽는다
     opt = make_optimizer(model, a)
     scaler = torch.cuda.amp.GradScaler(enabled=a.precision == "fp16")
     amp = amp_factory(a)
@@ -269,7 +280,7 @@ def run(a, key: str, dev: str) -> dict:
     print(f"[l0] {l0:.4f}", flush=True)
 
     ce_h, gn_h, sc_h, sk_h, dt_h = [], [], [], [], []
-    snaps, curve = [], []
+    snaps, curve, pn_h = [], [], []
     win = deque(maxlen=MA_WIN)
     min_ma, bad, nan_run = math.inf, 0, 0
     div_kind = div_step = None
@@ -277,6 +288,7 @@ def run(a, key: str, dev: str) -> dict:
     for step in range(a.steps):
         if step % a.stats_every == 0:
             snaps.append((step, *snapshot(model, stat_xy, amp)))
+            pn_h.append(param_norms(model))
         if step > 0 and step % a.eval_every == 0:
             te = time.time()
             curve.append((step, evaluate(model, val, a.curve_seqs, micro, a.T, dev, amp)))
@@ -327,6 +339,7 @@ def run(a, key: str, dev: str) -> dict:
         val_at_stop = evaluate(model, val, a.eval_seqs, micro, a.T, dev, amp)
         t_eval += time.time() - te
     snaps.append((steps_done, *snapshot(model, stat_xy, amp)))     # 마지막(또는 중단 시점) 상태
+    pn_h.append(param_norms(model))
     tail = [c for c in ce_h[-STAG_WIN:] if math.isfinite(c)]
     last500 = float(np.mean(tail)) if tail else None
     if div_kind is None and H is not None and (last500 is None or last500 >= H):
@@ -385,7 +398,9 @@ def run(a, key: str, dev: str) -> dict:
             first_attn_mean=per_layer("first_attn_mean"), resid_max=resid, resid_median=per_layer("resid_median"),
             logz_mean=outv("logz_mean"), logz_absmax=outv("logz_absmax"), logit_max=outv("logit_max"),
             logit_min=outv("logit_min"),
-            val_steps=np.array([s for s, _ in curve], np.int32), val_loss=np.array([v for _, v in curve], np.float64))
+            val_steps=np.array([s for s, _ in curve], np.int32), val_loss=np.array([v for _, v in curve], np.float64),
+            # 파라미터별 L2 노름 [시점, 파라미터]. 시점은 stat_steps와 같다
+            pnorm=np.stack(pn_h).astype(np.float32), pnorm_names=np.array(pn_names, dtype=np.str_))
         with open(out / f"results_{a.tag}.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     print(f"[done] {key} | l0 {l0:.4f} val {val_loss} | 발산 {div_kind} | 건너뜀 {n_skip} | "

@@ -3,10 +3,12 @@
     python code/lm/analyze_lm.py noise    # P0-4 재실행 잡음(p0noise_a·b)
     python code/lm/analyze_lm.py gate --precision fp16   # P1 불안정 재현 관문(fp16)
     python code/lm/analyze_lm.py gate --precision fp32   # fp32 관문(설계 §11, 2026-12-25)
+    python code/lm/analyze_lm.py gate --precision fp32 --out analysis_gate_fp32_final   # 다른 이름으로 저장
     python code/lm/analyze_lm.py p2       # P2 정밀도 확인(fp16 대 fp32)
-    python code/lm/analyze_lm.py main     # 본 실험(common.MAIN_PRECISION): 양성 대조, Q1~Q4, 보조·탐색 지표
-결과는 화면에 쓰고 results_lm/analysis_<명령>.json(gate는 analysis_gate_<정밀도>.json)에도 저장한다.
-본 실험 분석은 큐가 쓴 결과 파일(results_<host>_g*_s*.jsonl)만 읽는다.
+    python code/lm/analyze_lm.py main     # 본 실험(common.MAIN_PRECISION): 양성 대조, Q1~Q4, 보조·탐색 지표, 기술 통계
+    python code/lm/analyze_lm.py s1       # 선택 실험 S1(학습 위치 임베딩, 설계 §13.1-7): 판정하지 않는 보조 결과
+결과는 화면에 쓰고 results_lm/analysis_<명령>.json(gate는 analysis_gate_<정밀도>.json, --out을 주면 <NAME>.json)에도
+저장한다. JSON의 NaN·Inf는 null로 쓴다. 본 실험 분석은 큐가 쓴 결과 파일(results_<host>_g*_s*.jsonl)만 읽는다.
 """
 from __future__ import annotations
 
@@ -26,40 +28,68 @@ from common import BATCH, GRID, LAYERS, MAIN_CFG, MAIN_LOGITS, MAIN_PRECISION, R
 B_BOOT = 4000
 B_PERM = 20000
 SEEDS = (0, 1, 2)
+LEV3 = 1 - 0.05 / 3     # Q1·QK 있음 ΔB 구간 수준(크기 3개, Bonferroni)
 Q4_MARGIN = 0.02        # 최적 학습률 loss 차이가 이 안이면 "실질적 차이 없음"
 USABLE = 0.1            # 칸 최저 loss + 이 값 이내 = 쓸 만한 학습률
+H_UNIGRAM = 7.664       # 학습 데이터 유니그램 엔트로피(P0-5). 기록에 값이 없을 때 쓴다
+NEAR_H = 0.1            # 마지막 500 step 평균 훈련 loss가 유니그램 엔트로피에서 이만큼 안이면 문턱 근처 런
 GATE_LRS = (1e-2, 3e-2, 1e-1, 3e-1)
 RESULT_GLOB = "results_*_g*_s*.jsonl"
 OUT: dict = {}
 
+# Q1(ΔB) 판정 범주별 문장(설계 §5.2). 2026-12-25 재검토(본 실험 결과 전, 설계 §13): 방향은 짝 부트스트랩 구간과
+# 시드별 t 구간이 같은 쪽으로 0을 뺄 때만 쓴다. 시드 3개 부트스트랩은 구간이 좁아 거짓 검출이 명목보다 잦다.
+Q1_TEXT = {"lower": "bias 제거가 학습률 민감도를 낮췄다(H1 지지)",
+           "higher": "bias 제거가 학습률 민감도를 높였다",
+           "boot_only_lower": "부트스트랩 구간만 0을 뺌(시드 3개라 거짓 검출 가능, 방향 낮춤)",
+           "boot_only_higher": "부트스트랩 구간만 0을 뺌(시드 3개라 거짓 검출 가능, 방향 높임)",
+           "none": "차이를 관측하지 못했다"}
+NOTE_BIAS_ON = ("bias 있음 쪽에서는 QK-norm 효과가 보였다: bias 제거가 QK-norm과 겹치는 안정화를 했을 가능성"
+                "(판정은 §5.2대로)")
+# 칸 키는 (bias 있음?, QK-norm 있음?). ΔLRS = LRS(첫째) − LRS(둘째)
+FF, TF, FT, TT = (False, False), (True, False), (False, True), (True, True)
+COMPARE = (("PC_dQ_bias_off", FT, FF, 0.95),     # 양성 대조: bias 없음에서 ΔQ = LRS(QK 있음) − LRS(QK 없음)
+           ("dQ_bias_on", TT, TF, 0.95),
+           ("Q1_dB_qk_off", FF, TF, LEV3),       # Q1: QK 없음에서 ΔB = LRS(없음) − LRS(있음)
+           ("dB_qk_on", FT, TT, LEV3))
+SENS = (("dQ_bias_off", FT, FF, 0.95), ("dB_qk_off", FF, TF, LEV3), ("dB_qk_on", FT, TT, LEV3))
 
-def load(pattern=RESULT_GLOB):
-    """key마다 가장 늦게 끝난 기록 하나를 쓴다. 같은 key가 여러 번 있으면 OUT['duplicates']에 센다."""
-    recs, dup = {}, defaultdict(int)
+
+def load(pattern=RESULT_GLOB, pred=None):
+    """pred를 통과한 기록 사이에서 key마다 가장 늦게 끝난 기록 하나를 쓴다(끝난 시각이 같으면 파일·줄 순서상 뒤).
+    같은 key가 여러 번 있으면 key, 각 끝난 시각, 고른 기록을 화면에 찍고 OUT['duplicates']에도 남긴다.
+    파일은 errors="replace"로 읽는다(깨진 줄 하나로 분석 전체가 멈추지 않게. 그 줄은 JSON 해석에서 빠진다)."""
+    groups = {}
     for f in sorted(RES.glob(pattern)):
-        for line in open(f, encoding="utf-8"):
-            try:
-                r = json.loads(line)
-            except Exception:
-                continue
-            if "error" in r or "key" not in r:
-                continue
-            k = r["key"]
-            if k in recs:
-                dup[k] += 1
-                if r.get("finished", "") < recs[k].get("finished", ""):
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for n, line in enumerate(fh, 1):
+                try:
+                    r = json.loads(line)
+                except Exception:
                     continue
-            recs[k] = r
-    if dup:
-        OUT.setdefault("duplicates", {}).update(dup)
-    return list(recs.values())
+                if not isinstance(r, dict) or "error" in r or "key" not in r:
+                    continue
+                if pred is not None and not pred(r):
+                    continue
+                groups.setdefault(r["key"], []).append((r.get("finished") or "", f"{f.name}:{n}", r))
+    out = []
+    for k, g in groups.items():
+        pick = max(range(len(g)), key=lambda i: (g[i][0], i))
+        out.append(g[pick][2])
+        if len(g) > 1:
+            dup = {"n": len(g), "finished": [x[0] for x in g], "where": [x[1] for x in g],
+                   "chosen": {"finished": g[pick][0], "where": g[pick][1]}}
+            OUT.setdefault("duplicates", {})[k] = dup
+            say(f"[중복] {k}: 끝난 시각 {dup['finished']} ({', '.join(dup['where'])}) "
+                f"→ 고른 기록 {g[pick][0]} ({g[pick][1]})")
+    return out
 
 
-def is_main(r, precision=MAIN_PRECISION):
+def is_main(r, precision=MAIN_PRECISION, pos="rope"):
     """본 실험 설정의 런인가. key에 없는 설정(common.MAIN_CFG: 워밍업·weight decay·z-loss·클리핑·compile 등)도
-    확인한다. fp16이면 출력층 정밀도도 본 실험 값이어야 한다."""
+    확인한다. fp16이면 출력층 정밀도도 본 실험 값이어야 한다. pos='learned'는 선택 실험 S1(설계 §10)."""
     c = r["cfg"]
-    if not (c["precision"] == precision and c["steps"] == STEPS and c["pos"] == "rope" and c["batch"] == BATCH
+    if not (c["precision"] == precision and c["steps"] == STEPS and c["pos"] == pos and c["batch"] == BATCH
             and c["T"] == SEQ and c["layers"] == LAYERS and (precision == "fp32" or c["logits"] == MAIN_LOGITS)):
         return False
     return all(c.get(k) == v for k, v in MAIN_CFG.items())
@@ -85,6 +115,14 @@ def value_w(r):
         if v is None and r.get("val_curve"):
             v = r["val_curve"][-1][1]
     return r["l0"] if v is None or not math.isfinite(v) else min(v, r["l0"])
+
+
+def value_u(r):
+    """기술 통계·민감도(설계 §13.1-6): 실패 런(발산 셋, 또는 검증 loss 없음)에 ℓ0 대신 유니그램 엔트로피 H를 준
+    min(H, ℓ0). 정체 문턱(H)에서 값이 끊기지 않는다. 그 밖은 min(ℓ, ℓ0)."""
+    if r["diverged"] or r["val_loss"] is None:
+        return min(r.get("unigram_entropy") or H_UNIGRAM, r["l0"])
+    return min(r["val_loss"], r["l0"])
 
 
 def index(recs):
@@ -132,6 +170,158 @@ def g4(x):
     return "None" if x is None else f"{x:.4g}"
 
 
+def g3(x):
+    return "None" if x is None else f"{x:.3g}"
+
+
+def pct(x):
+    """상한 비율 표기: 10 이상은 정수, 그 아래는 유효숫자 두 자리(0.14, 3.7)."""
+    return f"{x:.0f}" if x >= 10 else f"{x:.2g}"
+
+
+def cell_name(k):
+    return f"bias={'on' if k[0] else 'off'},qk={'on' if k[1] else 'off'}"
+
+
+def finite(o):
+    """JSON에 쓰기 전에 NaN·Inf(float, np.floating)를 None으로 바꾼다(엄격한 파서도 읽게). numpy 값은 파이썬 값으로."""
+    if isinstance(o, dict):
+        return {k: finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [finite(v) for v in o]
+    if isinstance(o, np.ndarray):
+        return finite(o.tolist())
+    if isinstance(o, (float, np.floating)):
+        return float(o) if math.isfinite(o) else None
+    if isinstance(o, np.bool_):
+        return bool(o)
+    if isinstance(o, np.integer):
+        return int(o)
+    return o
+
+
+# ----------------------------------------------------------------------------
+# 구간과 판정 범주 (2026-12-25 재검토 반영, 본 실험 결과 전)
+# ----------------------------------------------------------------------------
+def resample(V, idx):
+    """학습률마다 시드를 다시 뽑은 표본. V: (7, 시드), idx: (B, 7, 시드) → (B, 7, 시드)."""
+    return np.take_along_axis(V[None].repeat(len(idx), 0), idx, axis=2)
+
+
+def seed_lrs(V):
+    """시드마다 따로 계산한 LRS(ℓ*도 그 시드 안에서). V: (7, 시드) → (시드,)."""
+    return np.array([float(lrs_of(V[:, j:j + 1])) for j in range(V.shape[1])])
+
+
+def t_quantile(level, df):
+    """t 분포의 양측 level 분위수. 자유도 2는 닫힌 식 L·sqrt(2/(1−L²))(0.95 → 4.303, 0.983 → 7.649).
+    그 밖은 scipy가 있으면 scipy, 없으면 NaN."""
+    if df == 2:
+        return level * math.sqrt(2 / (1 - level ** 2))
+    try:
+        from scipy.stats import t as tdist
+        return float(tdist.ppf((1 + level) / 2, df))
+    except Exception:
+        return float("nan")
+
+
+def t_ci(x, level):
+    """시드별 값 x(같은 비교를 시드마다 계산한 값)의 t 구간(자유도 n−1). est는 시드별 값의 평균이라
+    부트스트랩 쪽 est(시드 평균 곡선으로 계산)와 다를 수 있다."""
+    x = np.asarray(x, float)
+    n = len(x)
+    est = float(x.mean()) if n else float("nan")
+    if n < 2:
+        return {"est": est, "ci": (float("nan"), float("nan")), "level": level, "n": n}
+    h = t_quantile(level, n - 1) * float(x.std(ddof=1)) / math.sqrt(n)
+    return {"est": est, "ci": (est - h, est + h), "level": level, "n": n}
+
+
+def side(c):
+    """구간이 0 아래면 −1, 0 위면 +1, 0을 포함하거나 NaN이면 0."""
+    return -1 if c[1] < 0 else (1 if c[0] > 0 else 0)
+
+
+def category(boot_c, t_c):
+    """판정 범주: 두 구간이 같은 쪽으로 0을 빼면 lower/higher. 부트스트랩만 0을 빼면(t 구간이 0을 포함하거나
+    반대쪽) boot_only_lower/boot_only_higher. 그 밖은 none."""
+    sb, st = side(boot_c), side(t_c)
+    if sb and sb == st:
+        return "lower" if sb < 0 else "higher"
+    if sb:
+        return "boot_only_lower" if sb < 0 else "boot_only_higher"
+    return "none"
+
+
+def rule_stats(ix, d, keys, idx, fn=value):
+    """값 규칙 fn으로 칸마다 행렬, LRS와 최적 loss(점추정·부트스트랩·시드별). 덜 찬 칸은 L 등에 넣지 않는다."""
+    st = {"V": {}, "L": {}, "Lb": {}, "Ls": {}, "best": {}, "bestb": {}, "bests": {}}
+    for k in keys:
+        v = cell_matrix(ix, d, k[0], k[1], fn=fn)
+        st["V"][k] = v
+        if np.isnan(v).any():
+            continue
+        vb = resample(v, idx)
+        st["L"][k], st["Lb"][k], st["Ls"][k] = float(lrs_of(v)), lrs_of(vb), seed_lrs(v)
+        st["best"][k], st["bestb"][k], st["bests"][k] = float(best_of(v)), best_of(vb), v.min(axis=0)
+    return st
+
+
+def compare(st, k1, k0, level):
+    """ΔLRS = LRS(k1) − LRS(k0)의 (부트스트랩 결과, 시드별 t 결과). 칸이 덜 찼으면 None."""
+    if k1 not in st["L"] or k0 not in st["L"]:
+        return None
+    b = {"est": st["L"][k1] - st["L"][k0], "ci": ci(st["Lb"][k1] - st["Lb"][k0], level), "level": level}
+    return b, t_ci(st["Ls"][k1] - st["Ls"][k0], level)
+
+
+def q4_of(st, k1, k0):
+    """Q4: 각자 최적 학습률의 검증 loss 차이(k1 − k0 = 없음 − 있음). 95% 부트스트랩과 시드별 t 구간(시드마다
+    그 시드의 최적). '실질적 차이 없음'은 두 구간이 모두 ±0.02 안, 방향은 두 구간이 같은 쪽으로 0을 뺄 때만 쓴다
+    (설계 §5.2 Q4의 두 문장은 함께 적용)."""
+    if k1 not in st["best"] or k0 not in st["best"]:
+        return None, None
+    c = ci(st["bestb"][k1] - st["bestb"][k0], 0.95)
+    t = t_ci(st["bests"][k1] - st["bests"][k0], 0.95)
+
+    def within(z):
+        return -Q4_MARGIN <= z[0] and z[1] <= Q4_MARGIN
+    parts = ["실질적 차이 없음(±0.02 안)"] if within(c) and within(t["ci"]) else []
+    cat = category(c, t["ci"])
+    if cat in ("lower", "higher"):
+        parts.append("bias 없음이 낮음" if cat == "lower" else "bias 없음이 높음")
+    elif cat != "none":
+        way = "bias 없음이 낮음" if cat == "boot_only_lower" else "bias 없음이 높음"
+        parts.append(f"부트스트랩 구간만 0을 뺌(시드 3개라 거짓 검출 가능, 방향 {way})")
+    return ({"est": st["best"][k1] - st["best"][k0], "ci": c, "verdict": ", ".join(parts) if parts else "판정 보류",
+             "category": cat, "best_on": st["best"][k0], "best_off": st["best"][k1]}, t)
+
+
+def q1_bound(db, db_t, dq):
+    """설계 §5.2·§13.1-2·3·§13.3-3의 상한. x = ΔB 98.3% 부트스트랩 아래 끝 ÷ ΔQ 추정, x′ = 분모를 ΔQ 95% 구간의
+    0에 가까운 끝으로, x_t = 분자를 시드별 t 구간 아래 끝으로(그 끝이 0 이상이면 H1 쪽 효과가 구간에 없으므로 0). 단위 %.
+    (다)의 상한 문장은 x와 x_t가 모두 100 미만일 때만 쓴다(§13.3-3). 하나라도 100 이상이면 (다′)."""
+    x = 100 * abs(db["ci"][0]) / abs(dq["est"])
+    xp = 100 * abs(db["ci"][0]) / abs(dq["ci"][1])
+    t_lo = db_t["ci"][0] if db_t is not None else float("nan")
+    xt = 100 * max(0.0, -t_lo) / abs(dq["est"]) if math.isfinite(t_lo) else None
+    nums = f"x = {pct(x)}%, x′ = {pct(xp)}%, x_t = {'계산 불가' if xt is None else pct(xt) + '%'}"
+    if x >= 100:
+        note = "구간이 넓어 bias 제거의 효과가 QK-norm 효과보다 작다고도 말할 수 없음(§13.1-3)"
+        text = f"{note}: {nums}"
+    elif xt is not None and xt >= 100:
+        note = "시드별 t 구간을 넣으면 구간이 넓어 bias 제거의 효과가 QK-norm 효과보다 작다고도 말할 수 없음(§13.3-3)"
+        text = f"{note}: {nums}"
+    else:
+        note = "ΔQ의 불확실성을 넣으면 QK-norm 효과보다 작다고 말할 수 없음" if xp >= 100 else None
+        text = (f"효과가 있더라도 QK-norm 효과의 {pct(x)}% 이하(ΔQ 구간을 반영하면 {pct(xp)}% 이하, 시드별 t 구간 기준 "
+                f"{'계산 불가' if xt is None else pct(xt) + '% 이하'})")
+        if note:
+            text += f"; {note}"
+    informative = x < 100 and (xt is None or xt < 100)
+    return {"x": x, "x_prime": xp, "x_t": xt, "informative": informative, "note": note}, text
+
+
 # ----------------------------------------------------------------------------
 def cmd_noise(args):
     ta, tb = args.pair.split(",")
@@ -163,7 +353,7 @@ def cmd_gate(args):
     H1을 가장 강하게 지지하는 결과)이다. 이때 본 실험을 열지 않으면 주 질문을 검정할 수 없다. 단서는 OUT['caveat']에
     남기고, 본 실험의 양성 대조(bias 없음 쪽 ΔQ)가 약할 수 있다는 뜻이다."""
     prec = args.precision
-    ix = index([r for r in load() if is_main(r, prec)])
+    ix = index(load(pred=lambda r: is_main(r, prec)))
 
     def unstable(r):
         return r["diverged"] or (r["max_att_logit"] or 0) > 1e3
@@ -223,8 +413,10 @@ def cmd_p2(_):
     (c) bias 효과(없음 − 있음)의 부호가 같다.
     (c)는 두 정밀도 모두에서 bias 수준 하나 이상이 발산하지 않은 학습률에서만 비교한다(2026-12-25, P2 결과를 보기 전에
     정함). 두 bias 수준이 모두 발산하면 둘 다 ℓ0라 차이는 ℓ0의 수치 잡음뿐이고, 한 정밀도에서만 모두 발산했다면 (a)가 이미
-    깨진 것이기 때문이다. 비교하지 않은 학습률은 이유와 함께 남긴다. 런이 빠지면 판정하지 않는다('결과 부족')."""
-    recs = load()
+    깨진 것이기 때문이다. 비교하지 않은 학습률은 이유와 함께 남긴다. 런이 빠지면 판정하지 않는다('결과 부족').
+    2026-12-25 재검토: (b)에 수렴한 짝이 없으면 b_ok는 None. 판정 순서는 결과 부족 → (a)가 깨지면 '일부 불통' →
+    (b)나 (c)에 비교할 런이 없으면 '판정 불가((b)·(c) 비교 대상 없음)' → 나머지는 통과/일부 불통."""
+    recs = load(pred=lambda r: is_main(r, "fp16") or is_main(r, "fp32"))
     i16 = index([r for r in recs if is_main(r, "fp16")])
     i32 = index([r for r in recs if is_main(r, "fp32")])
     rows, diffs, signs, missing, agree = [], [], [], 0, True
@@ -260,14 +452,21 @@ def cmd_p2(_):
             signs.append({"lr": lr, "comparable": True, "s16": s16, "s32": s32, "agree": s16 == s32})
     mean_diff = float(np.mean(diffs)) if diffs else None
     comp = [x for x in signs if x["comparable"]]
+    c_ok = all(x["agree"] for x in comp) if comp else None
+    if missing:
+        verdict = "결과 부족"
+    elif not agree:
+        verdict = "일부 불통"
+    elif not diffs or not comp:
+        verdict = "판정 불가((b)·(c) 비교 대상 없음)"
+    else:
+        verdict = "통과" if mean_diff <= 0.02 and c_ok else "일부 불통"
     res = {"missing": missing,
            "a_div_agree": None if missing else agree,
            "b_mean_absdiff": mean_diff, "b_n": len(diffs),
-           "b_ok": None if missing else (mean_diff is not None and mean_diff <= 0.02),
-           "c_sign_agree": None if (missing or not comp) else all(x["agree"] for x in comp),
-           "c_signs": signs, "rows": rows,
-           "verdict": "결과 부족" if missing else ("통과" if agree and mean_diff is not None and mean_diff <= 0.02
-                                                    and comp and all(x["agree"] for x in comp) else "일부 불통")}
+           "b_ok": None if (missing or not diffs) else mean_diff <= 0.02,
+           "c_sign_agree": None if (missing or not comp) else c_ok,
+           "c_signs": signs, "rows": rows, "verdict": verdict}
     say(f"\nP2: {res['verdict']} | (a) 발산 일치 {res['a_div_agree']} (b) 평균 |차이| {g4(mean_diff)} "
         f"({len(diffs)}쌍) (c) 부호 {signs}")
     OUT.update(res)
@@ -294,117 +493,296 @@ def strat_perm(runs, rng):
     return int(obs), cnt / B_PERM
 
 
+def div_summary(runs, ix_pair, prng):
+    """발산 비율(보강 포함): 층화 순열 검정, 범주, 짝 단위(같은 학습률·시드의 bias 있음/없음)."""
+    obs, p = strat_perm([(r["cfg"]["lr"], r["cfg"]["bias"] == "on", r["diverged"]) for r in runs], prng)
+    kinds = defaultdict(lambda: defaultdict(int))
+    for r in runs:
+        kinds["on" if r["cfg"]["bias"] == "on" else "off"][r["div_kind"] or "none"] += 1
+    pairs = defaultdict(int)
+    for r in runs:
+        if r["cfg"]["bias"] != "on":
+            continue
+        o = ix_pair(r)
+        if o is not None and r["diverged"] != o["diverged"]:
+            pairs["on_only" if r["diverged"] else "off_only"] += 1
+    return {"obs_off_minus_on": obs, "p": p, "kinds": {b: dict(v) for b, v in kinds.items()},
+            "pairs": dict(pairs), "n": len(runs)}
+
+
+def curve_e2(r):
+    """곡선 파일(npz)의 E2(설계 §5.4): (log Z 평균의 마지막 유한값, log Z 평균의 유한 최댓값,
+    출력 logit 최대의 유한 최댓값). 파일이 없거나 읽지 못하면 None."""
+    rel = r.get("curves")
+    if not rel:
+        return None
+    p = RES / rel
+    if not p.is_file():
+        return None
+    try:
+        with np.load(p) as z:
+            lz = np.asarray(z["logz_mean"], float)
+            lm = np.asarray(z["logit_max"], float)
+    except Exception:
+        return None
+    fz, fm = lz[np.isfinite(lz)], lm[np.isfinite(lm)]
+    return (float(fz[-1]) if fz.size else None, float(fz.max()) if fz.size else None,
+            float(fm.max()) if fm.size else None)
+
+
+def agg(vals, f):
+    vals = [v for v in vals if v is not None]
+    return float(f(vals)) if vals else None
+
+
+def describe(ix, d, keys, M, W, U):
+    """기술 통계(설계 §13.1-6, 판정에 쓰지 않음). 칸별 LRS와 부트스트랩 95% 구간·ℓ*·각자 최적 학습률·실패 런 수,
+    ΔB의 학습률별 분해(합이 ΔB), 두 칸 모두 실패 런이 없는 학습률만의 LRS·ΔB, Q4의 학습률별 짝 차이."""
+    out = {"cells": {}, "dB_by_lr": {}, "no_fail": {}, "Q4_by_lr": {}}
+    fail = {}
+    for k in keys:
+        if k not in M["L"]:
+            continue
+        runs = [[ix[(d, k[0], k[1], lr, s)] for s in SEEDS] for lr in GRID]
+        fail[k] = np.array([[bool(r["diverged"]) for r in row] for row in runs])
+        kinds = defaultdict(int)
+        for row in runs:
+            for r in row:
+                if r["diverged"]:
+                    kinds[r["div_kind"]] += 1
+        m = M["V"][k].mean(axis=1)
+        i = int(np.argmin(m))
+        out["cells"][cell_name(k)] = {"LRS": M["L"][k], "ci95": ci(M["Lb"][k], 0.95), "l_star": float(m[i]),
+                                      "best_lr": GRID[i], "n_fail": int(fail[k].sum()), "fail_kinds": dict(kinds),
+                                      "LRS_wortsman": W["L"][k], "LRS_unigram": U["L"][k]}
+    for q in (False, True):
+        k1, k0 = (False, q), (True, q)          # k1: bias 없음, k0: bias 있음
+        if k1 not in fail or k0 not in fail:
+            continue
+        qn = f"qk={'on' if q else 'off'}"
+        m1, m0 = M["V"][k1].mean(axis=1), M["V"][k0].mean(axis=1)
+        out["dB_by_lr"][qn] = {lr: float(c) for lr, c in zip(GRID, ((m1 - m1.min()) - (m0 - m0.min())) / len(GRID))}
+        ok = ~(fail[k1].any(axis=1) | fail[k0].any(axis=1))
+        nf = {"lrs": [lr for lr, o in zip(GRID, ok) if o], "LRS_off": None, "LRS_on": None, "dB": None}
+        if ok.any():
+            a1, a0 = m1[ok], m0[ok]
+            nf["LRS_off"], nf["LRS_on"] = float((a1 - a1.min()).mean()), float((a0 - a0.min()).mean())
+            nf["dB"] = nf["LRS_off"] - nf["LRS_on"]
+        out["no_fail"][qn] = nf
+        b1, b0 = int(np.argmin(m1)), int(np.argmin(m0))
+        out["Q4_by_lr"][qn] = {"diff_off_minus_on": {lr: float(x) for lr, x in zip(GRID, m1 - m0)},
+                               "best_lr_off": GRID[b1], "best_lr_on": GRID[b0], "same_best_lr": b1 == b0}
+    return out
+
+
+def width_stats(ix, d, V, complete, idx):
+    """한 크기의 계산(출력은 하지 않는다). 부트스트랩 표본 idx는 네 칸과 세 값 규칙이 함께 쓴다."""
+    keys = list(V)
+    M = rule_stats(ix, d, keys, idx, value)
+    W = rule_stats(ix, d, keys, idx, value_w)       # 보조: Wortsman 정의 그대로(설계 §11)
+    U = rule_stats(ix, d, keys, idx, value_u)       # 기술 통계·민감도: 실패 런 = 유니그램 엔트로피(§13.1-6)
+    w = {"n_complete": sum(complete.values()), "LRS": {cell_name(k): M["L"].get(k) for k in keys}}
+    for name, k1, k0, lev in COMPARE:
+        x = compare(M, k1, k0, lev)
+        if x is not None:
+            w[name], w[name + "_t"] = x
+    for grp, st in (("sens_wortsman", W), ("sens_unigram", U)):
+        w[grp] = {}
+        for name, k1, k0, lev in SENS:
+            x = compare(st, k1, k0, lev)
+            if x is not None:
+                w[grp][name] = {**x[0], "t": x[1]}
+    # 양성 대조(§5.2)와 Q1 범주를 세 값 규칙으로 구한다. 양성 대조가 규칙에 따라 갈리면 그 크기는 검출력 없음.
+    pw, c1 = {}, {}
+    for rn, st in (("main", M), ("wortsman", W), ("unigram", U)):
+        x = compare(st, FT, FF, 0.95)
+        pw[rn] = bool(x is not None and x[0]["ci"][1] < 0 and x[1]["ci"][1] < 0)
+        x = compare(st, FF, TF, LEV3)
+        c1[rn] = category(x[0]["ci"], x[1]["ci"]) if x is not None else None
+    robust = len(set(pw.values())) == 1
+    power = pw["main"] and robust
+    w.update({"power_confirmed": power, "power_main": pw["main"], "power_robust": robust, "power_by_rule": pw})
+    if not robust:
+        w["power_note"] = "양성 대조 판정이 실패 런 값 규칙에 민감"
+    if "PC_dQ_bias_off" in w and M["L"].get(FF):
+        w["PC_dQ_rel"] = w["PC_dQ_bias_off"]["est"] / M["L"][FF]
+    # Q1(98.3%): 범주가 규칙에 따라 갈리면 판정 보류. 검출력이 없는 크기는 §13.1-1.
+    if "Q1_dB_qk_off" in w:
+        cm = c1["main"]
+        w["Q1_category"], w["Q1_category_by_rule"] = cm, c1
+        if c1["wortsman"] != cm or c1["unigram"] != cm:
+            v = f"판정 보류(실패 런 값 규칙에 민감): 주 {cm}, Wortsman {c1['wortsman']}, 유니그램 {c1['unigram']}"
+            if not power:
+                v += "; 이 크기에서 양성 대조 미검출"
+        elif not power:
+            v = ("판정 보류(이 크기에서 양성 대조 미검출)" if cm == "none"
+                 else Q1_TEXT[cm] + " (이 크기에서는 양성 대조를 검출하지 못했다)")
+        else:
+            v = Q1_TEXT[cm]
+            dq, db = w["PC_dQ_bias_off"], w["Q1_dB_qk_off"]
+            if cm == "none" and dq["est"] < 0 and db["ci"][0] < 0:
+                w["Q1_bound"], txt = q1_bound(db, w["Q1_dB_qk_off_t"], dq)
+                v += "; " + txt
+        w["Q1_verdict"] = v
+        w["Q1_dB_seedwise"] = (M["Ls"][FF] - M["Ls"][TF]).tolist()
+    if FT in M["Ls"] and TT in M["Ls"]:
+        w["dB_qk_on_seedwise"] = (M["Ls"][FT] - M["Ls"][TT]).tolist()
+    # Q2: 상호작용 = ΔB(QK 없음) − ΔB(QK 있음). differs는 두 구간이 같은 쪽으로 0을 뺄 때만 True.
+    if all(k in M["L"] for k in keys):
+        L, Lb, Ls = M["L"], M["Lb"], M["Ls"]
+        c = ci((Lb[FF] - Lb[TF]) - (Lb[FT] - Lb[TT]), 0.95)
+        t = t_ci((Ls[FF] - Ls[TF]) - (Ls[FT] - Ls[TT]), 0.95)
+        cat = category(c, t["ci"])
+        w["Q2_interaction"] = {"est": (L[FF] - L[TF]) - (L[FT] - L[TT]), "ci": c, "level": 0.95,
+                               "differs": cat in ("lower", "higher"), "boot_only": cat.startswith("boot_only")}
+        w["Q2_interaction_t"] = t
+    for q in (False, True):
+        x, t = q4_of(M, (False, q), (True, q))
+        if x is not None:
+            name = f"Q4_best_qk_{'on' if q else 'off'}"
+            w[name], w[name + "_t"] = x, t
+    # 해석 메모: bias 없음 쪽 검출력은 없는데 bias 있음 쪽 ΔQ는 두 구간 모두 0 아래
+    if not power and "dQ_bias_on" in w and w["dQ_bias_on"]["ci"][1] < 0 and w["dQ_bias_on_t"]["ci"][1] < 0:
+        w["note_bias_on_pc"] = NOTE_BIAS_ON
+    # 민감도(2026-12-25 재검토, 설계 §11): 폭 256은 관문 런(시드 0)을 뺀 시드 1·2만의 점추정(구간 없음, 판정에 쓰지 않음)
+    if d == 256:
+        cols = [SEEDS.index(1), SEEDS.index(2)]
+        s12 = {k: float(lrs_of(V[k][:, cols])) for k in keys if complete[k]}
+
+        def dd(k1, k0):
+            return s12[k1] - s12[k0] if k1 in s12 and k0 in s12 else None
+        w["seeds12"] = {"LRS": {cell_name(k): s12.get(k) for k in keys}, "dQ_bias_off": dd(FT, FF),
+                        "dQ_bias_on": dd(TT, TF), "dB_qk_off": dd(FF, TF), "dB_qk_on": dd(FT, TT),
+                        "interaction": (s12[FF] - s12[TF]) - (s12[FT] - s12[TT]) if len(s12) == 4 else None}
+    w["desc"] = describe(ix, d, keys, M, W, U)
+    return w
+
+
+def width_lines(d, w):
+    """한 크기의 출력 줄. 양성 대조 단서를 붙인 뒤에 만든다."""
+    tag = " [§5.2 단서]"
+    out = [f"\n[폭 {d}] 칸 완성 {w['n_complete']}/4"]
+    cells = w["desc"]["cells"]
+    for name, x in w["LRS"].items():
+        c = cells.get(name)
+        if c is None:
+            out.append(f"  LRS {name}: 미완료")
+            continue
+        out.append(f"  LRS {name}: {x:.4f} [95% {c['ci95'][0]:.4f}, {c['ci95'][1]:.4f}] | ℓ* {c['l_star']:.4f} "
+                   f"(lr {c['best_lr']:g}) | 실패 런 {c['n_fail']} {c['fail_kinds']} | Wortsman 정의 그대로 "
+                   f"{c['LRS_wortsman']:.4f} | 유니그램 대체 {c['LRS_unigram']:.4f}")
+    for k in ("PC_dQ_bias_off", "dQ_bias_on", "Q1_dB_qk_off", "dB_qk_on"):
+        if k in w:
+            t = w[k + "_t"]
+            out.append(f"  {k}: {fmt_ci(w[k]['est'], w[k]['ci'])} ({w[k]['level']:.1%}) | 시드별 t "
+                       f"{fmt_ci(t['est'], t['ci'])}{tag if w[k].get('caveat') else ''}")
+    pw = w["power_by_rule"]
+    out.append(f"  검출력 확인: {w['power_confirmed']} (주 규칙 {pw['main']}, Wortsman 정의 그대로 {pw['wortsman']}, "
+               f"유니그램 대체 {pw['unigram']}){' | ' + w['power_note'] if w.get('power_note') else ''}")
+    if "PC_dQ_rel" in w:
+        out.append(f"  ΔQ 상대 크기(ΔQ / LRS(bias 없음, QK없음)): {w['PC_dQ_rel']:+.3f}")
+    if "Q1_verdict" in w:
+        cb = w["Q1_category_by_rule"]
+        out.append(f"  Q1: {w['Q1_verdict']} | 시드별 ΔB {['%+.4f' % x for x in w['Q1_dB_seedwise']]}")
+        out.append(f"  Q1 범주: 주 규칙 {cb['main']}, Wortsman 정의 그대로 {cb['wortsman']}, 유니그램 대체 {cb['unigram']}")
+    if "Q1_bound" in w:
+        b = w["Q1_bound"]
+        out.append(f"  Q1 상한(%): x {g4(b['x'])}, x′ {g4(b['x_prime'])}, x_t {g4(b['x_t'])} | 정보 있음 "
+                   f"{b['informative']}{' | ' + b['note'] if b['note'] else ''}")
+    if "dB_qk_on_seedwise" in w:
+        out.append(f"  QK 있음 시드별 ΔB {['%+.4f' % x for x in w['dB_qk_on_seedwise']]}")
+    for grp, label in (("sens_wortsman", "보조(Wortsman 정의 그대로)"),
+                       ("sens_unigram", "기술 통계(실패 런 = 유니그램 엔트로피)")):
+        for k, x in w[grp].items():
+            out.append(f"  {label} {k}: {fmt_ci(x['est'], x['ci'])} ({x['level']:.1%}) | 시드별 t "
+                       f"{fmt_ci(x['t']['est'], x['t']['ci'])}{tag if x.get('caveat') else ''}")
+    if "Q2_interaction" in w:
+        q2, t = w["Q2_interaction"], w["Q2_interaction_t"]
+        out.append(f"  Q2 상호작용: {fmt_ci(q2['est'], q2['ci'])} | 시드별 t {fmt_ci(t['est'], t['ci'])} → "
+                   f"differs {q2['differs']}{' (부트스트랩 구간만 0을 뺌)' if q2['boot_only'] else ''}"
+                   f"{tag if q2.get('caveat') else ''}")
+    for q in ("off", "on"):
+        k = f"Q4_best_qk_{q}"
+        if k in w:
+            t = w[k + "_t"]
+            out.append(f"  Q4 (QK {q}) 최적 loss 차이: {fmt_ci(w[k]['est'], w[k]['ci'])} | 시드별 t "
+                       f"{fmt_ci(t['est'], t['ci'])} → {w[k]['verdict']}")
+    ds = w["desc"]
+    for qn, x in ds["dB_by_lr"].items():
+        out.append(f"  ΔB 학습률별 분해({qn}, 합 = ΔB): " + " ".join(f"{lr:g}:{v:+.4f}" for lr, v in x.items()))
+        nf = ds["no_fail"][qn]
+        lrs = ", ".join(f"{lr:g}" for lr in nf["lrs"])
+        out.append(f"  실패 없는 학습률만({qn}; {lrs}): LRS 없음 {g4(nf['LRS_off'])}, 있음 {g4(nf['LRS_on'])}, "
+                   f"ΔB {g4(nf['dB'])}")
+        qd = ds["Q4_by_lr"][qn]
+        out.append(f"  Q4 학습률별 짝 차이({qn}, 없음 − 있음): "
+                   + " ".join(f"{lr:g}:{v:+.4f}" for lr, v in qd["diff_off_minus_on"].items())
+                   + f" | 각자 최적 lr 없음 {qd['best_lr_off']:g}, 있음 {qd['best_lr_on']:g} (같음 {qd['same_best_lr']})")
+    if "seeds12" in w:
+        s = w["seeds12"]
+        lt = ", ".join(f"{n} {g4(v)}" for n, v in s["LRS"].items())
+        out.append(f"  시드 1·2만(관문 런 제외, 점추정): {lt} | ΔQ 없음 {g4(s['dQ_bias_off'])}, "
+                   f"ΔQ 있음 {g4(s['dQ_bias_on'])}, ΔB QK없음 {g4(s['dB_qk_off'])}, ΔB QK있음 {g4(s['dB_qk_on'])}, "
+                   f"상호작용 {g4(s['interaction'])}")
+    if "note_bias_on_pc" in w:
+        out.append(f"  메모: {w['note_bias_on_pc']}")
+    return out
+
+
 def cmd_main(_):
-    recs = [r for r in load() if is_main(r)]
+    """본 실험 분석(설계 §5, §13.1). 2026-12-25 재검토 반영(본 실험 결과 전, 사용자가 위임한 결정, 설계 §13):
+    - 구간: 사전 등록한 짝 부트스트랩(4,000회)에 더해, 같은 비교를 시드마다 계산한 값 3개로 t 구간(자유도 2)을 낸다.
+      양성 대조 검출과 Q1·Q2·Q4의 방향은 두 구간이 같은 쪽으로 0을 뺄 때만 쓴다.
+    - 실패 런 값 민감도: 주 규칙, Wortsman 정의 그대로, 유니그램 엔트로피 대체로 양성 대조와 Q1 범주를 구한다.
+      양성 대조가 갈리면 그 크기는 검출력 없음, Q1 범주가 갈리면 Q1은 판정 보류.
+    - 검출력이 없는 크기의 Q1은 판정 보류나 단서(§13.1-1). 상한 x·x′·x_t(§13.1-2·3). 기술 통계(§13.1-6).
+    - 어느 크기에서도 검출력이 없으면 단서를 폭별 출력보다 먼저 찍고 안정성 항목마다 caveat를 단다(§5.2).
+    폭별 계산을 먼저 다 하고 출력한다. 부트스트랩 난수는 폭마다 한 번 뽑는 순서 그대로다."""
+    recs = load(pred=is_main)
     ix = index(recs)
     rng = np.random.default_rng(0)
     res = {"widths": {}}
-    say("== 학습률 민감도(LRS, Wortsman 정의) · 짝 부트스트랩 4,000회 ==")
+    say("== 학습률 민감도 LRS(Wortsman 식, 실패 런 값은 §4.4 주 규칙) · 짝 부트스트랩 4,000회 + 시드별 t 구간 ==")
     for d in WIDTHS:
         V = {(b, q): cell_matrix(ix, d, b, q) for b in (True, False) for q in (False, True)}
         complete = {k: not np.isnan(v).any() for k, v in V.items()}
         if not any(complete.values()):
             continue
         idx = rng.integers(0, len(SEEDS), size=(B_BOOT, len(GRID), len(SEEDS)))
-        boot = {k: np.take_along_axis(v[None].repeat(B_BOOT, 0), idx, axis=2) for k, v in V.items() if complete[k]}
-        L = {k: float(lrs_of(v)) for k, v in V.items() if complete[k]}
-        Lb = {k: lrs_of(v) for k, v in boot.items()}
-        best = {k: float(best_of(v)) for k, v in V.items() if complete[k]}
-        bestb = {k: best_of(v) for k, v in boot.items()}
-        w = {"LRS": {f"bias={'on' if b else 'off'},qk={'on' if q else 'off'}": L.get((b, q)) for (b, q) in V}}
-        # 보조: Wortsman 정의 그대로의 LRS(정체는 최종 검증 loss, 회복 실패는 중단 시점 검증 loss). 같은 부트스트랩 표본.
-        Vw = {k: cell_matrix(ix, d, k[0], k[1], fn=value_w) for k in V}
-        Lw = {k: float(lrs_of(v)) for k, v in Vw.items() if complete[k]}
-        Lwb = {k: lrs_of(np.take_along_axis(v[None].repeat(B_BOOT, 0), idx, axis=2)) for k, v in Vw.items() if complete[k]}
-        w["sens_wortsman"] = {}
-        for name, k1, k0, lev in (("dQ_bias_off", (False, True), (False, False), 0.95),
-                                  ("dB_qk_off", (False, False), (True, False), 1 - 0.05 / 3),
-                                  ("dB_qk_on", (False, True), (True, True), 1 - 0.05 / 3)):
-            if k1 in Lw and k0 in Lw:
-                w["sens_wortsman"][name] = {"est": Lw[k1] - Lw[k0], "ci": ci(Lwb[k1] - Lwb[k0], lev), "level": lev}
-
-        def diff(k1, k0, level, store, src=(L, Lb)):
-            P, PB = src
-            if k1 in P and k0 in P:
-                est, c = P[k1] - P[k0], ci(PB[k1] - PB[k0], level)
-                w[store] = {"est": est, "ci": c, "level": level}
-                return est, c
-            return None, None
-
-        # 양성 대조: bias 없음에서 ΔQ = LRS(QK 있음) − LRS(QK 없음)
-        dq, dq_ci = diff((False, True), (False, False), 0.95, "PC_dQ_bias_off")
-        diff((True, True), (True, False), 0.95, "dQ_bias_on")
-        power = dq_ci is not None and dq_ci[1] < 0
-        w["power_confirmed"] = power
-        # Q1: QK 없음에서 ΔB = LRS(없음) − LRS(있음), 98.3% 구간
-        db, db_ci = diff((False, False), (True, False), 1 - 0.05 / 3, "Q1_dB_qk_off")
-        diff((False, True), (True, True), 1 - 0.05 / 3, "dB_qk_on")
-        if db_ci is not None:
-            if db_ci[1] < 0:
-                v = "bias 제거가 학습률 민감도를 낮췄다(H1 지지)"
-            elif db_ci[0] > 0:
-                v = "bias 제거가 학습률 민감도를 높였다"
-            else:
-                v = "차이를 관측하지 못했다"
-                if power and dq < 0 and db_ci[0] < 0:
-                    v += f"; 효과가 있더라도 QK-norm 효과의 {100 * abs(db_ci[0]) / abs(dq):.0f}% 이하"
-            w["Q1_verdict"] = v
-            seedwise = []
-            for j in range(len(SEEDS)):
-                seedwise.append(float(lrs_of(V[(False, False)][:, j:j + 1]) - lrs_of(V[(True, False)][:, j:j + 1])))
-            w["Q1_dB_seedwise"] = seedwise
-        if complete[(False, True)] and complete[(True, True)]:
-            w["dB_qk_on_seedwise"] = [float(lrs_of(V[(False, True)][:, j:j + 1]) - lrs_of(V[(True, True)][:, j:j + 1]))
-                                      for j in range(len(SEEDS))]
-        # Q2: 상호작용 = ΔB(QK 없음) − ΔB(QK 있음)
-        if all(k in L for k in V):
-            est = (L[(False, False)] - L[(True, False)]) - (L[(False, True)] - L[(True, True)])
-            bb = (Lb[(False, False)] - Lb[(True, False)]) - (Lb[(False, True)] - Lb[(True, True)])
-            c = ci(bb, 0.95)
-            w["Q2_interaction"] = {"est": est, "ci": c, "differs": not (c[0] <= 0 <= c[1])}
-        # Q4: 각자 최적 학습률의 검증 loss 차이(없음 − 있음)
-        for q in (False, True):
-            k1, k0 = (False, q), (True, q)
-            if k1 in best and k0 in best:
-                est, c = best[k1] - best[k0], ci(bestb[k1] - bestb[k0], 0.95)
-                # 설계 §5.2 Q4의 두 문장은 함께 적용한다(구간이 ±0.02 안이면서 0을 빼면 둘 다 쓴다)
-                parts = (["실질적 차이 없음(±0.02 안)"] if -Q4_MARGIN <= c[0] and c[1] <= Q4_MARGIN else [])
-                parts += ["bias 없음이 낮음"] if c[1] < 0 else (["bias 없음이 높음"] if c[0] > 0 else [])
-                verdict = ", ".join(parts) if parts else "판정 보류"
-                w[f"Q4_best_qk_{'on' if q else 'off'}"] = {"est": est, "ci": c, "verdict": verdict,
-                                                           "best_on": best[k0], "best_off": best[k1]}
-        res["widths"][d] = w
-        say(f"\n[폭 {d}] 칸 완성 {sum(complete.values())}/4")
-        for name, x in w["LRS"].items():
-            say(f"  LRS {name}: {x if x is None else round(x, 4)}")
-        for kname in ("PC_dQ_bias_off", "dQ_bias_on", "Q1_dB_qk_off", "dB_qk_on"):
-            if kname in w:
-                say(f"  {kname}: {fmt_ci(w[kname]['est'], w[kname]['ci'])} ({w[kname]['level']:.1%})")
-        say(f"  검출력 확인: {power}")
-        if "Q1_verdict" in w:
-            say(f"  Q1: {w['Q1_verdict']} | 시드별 ΔB {['%+.4f' % x for x in w['Q1_dB_seedwise']]}")
-        if "dB_qk_on_seedwise" in w:
-            say(f"  QK 있음 시드별 ΔB {['%+.4f' % x for x in w['dB_qk_on_seedwise']]}")
-        for kname, x in w["sens_wortsman"].items():
-            say(f"  보조(Wortsman 정의 그대로) {kname}: {fmt_ci(x['est'], x['ci'])} ({x['level']:.1%})")
-        if "Q2_interaction" in w:
-            say(f"  Q2 상호작용: {fmt_ci(w['Q2_interaction']['est'], w['Q2_interaction']['ci'])}")
-        for q in ("off", "on"):
-            k = f"Q4_best_qk_{q}"
-            if k in w:
-                say(f"  Q4 (QK {q}) 최적 loss 차이: {fmt_ci(w[k]['est'], w[k]['ci'])} → {w[k]['verdict']}")
+        res["widths"][d] = width_stats(ix, d, V, complete, idx)
 
     # 양성 대조 단서 규칙(설계 §5.2): 어느 크기에서도 양성 대조가 0 아래가 아니면 bias 안정성 결론을 내리지 않는다
     any_power = any(w.get("power_confirmed") for w in res["widths"].values())
     res["any_power"] = any_power
+    note = None
     if res["widths"] and not any_power:
         note = "[양성 대조가 어느 크기에서도 0 아래가 아니어서 bias 안정성 결론을 내리지 않음(설계 §5.2)] "
         res["stability_caveat"] = note
         say("\n" + note)
-        for d, w in res["widths"].items():
+        for w in res["widths"].values():
             if "Q1_verdict" in w:
                 w["Q1_verdict"] = note + w["Q1_verdict"]
-                say(f"  [폭 {d}] Q1: {w['Q1_verdict']}")
+            for k in ("Q2_interaction", "dB_qk_on"):
+                if k in w:
+                    w[k]["caveat"] = note
+            for grp in ("sens_wortsman", "sens_unigram"):
+                for x in w[grp].values():
+                    x["caveat"] = note
+    for d, w in res["widths"].items():
+        for line in width_lines(d, w):
+            say(line)
+
+    # 실패 런 값 규칙 민감도: 정체 문턱(유니그램 엔트로피) 근처에서 끝난 격자 런
+    near = []
+    for r in recs:
+        c, t5 = r["cfg"], r.get("train_last500")
+        if c["lr"] in GRID and c["seed"] in SEEDS and t5 is not None and math.isfinite(t5):
+            if abs(t5 - (r.get("unigram_entropy") or H_UNIGRAM)) < NEAR_H:
+                near.append({"key": r["key"], "div_kind": r["div_kind"], "train_last500": t5})
+    res["near_unigram"] = near
+    say(f"\n유니그램 엔트로피 문턱 근처 격자 런(|마지막 500 step 평균 − H| < {NEAR_H}): {len(near)}개")
+    for x in near:
+        say(f"  {x['key']} | 발산 {x['div_kind']} | 마지막 500 step 평균 {x['train_last500']:.4f}")
 
     # Q3: 크기 경향
     dbs = [(d, res["widths"][d]["Q1_dB_qk_off"]) for d in WIDTHS if d in res["widths"] and "Q1_dB_qk_off" in res["widths"][d]]
@@ -426,22 +804,14 @@ def cmd_main(_):
             runs = [r for r in recs if r["cfg"]["d"] == d and (r["cfg"]["qk"] == "on") == q]
             if not runs:
                 continue
-            obs, p = strat_perm([(r["cfg"]["lr"], r["cfg"]["bias"] == "on", r["diverged"]) for r in runs], prng)
-            kinds = defaultdict(lambda: defaultdict(int))
-            for r in runs:
-                kinds["on" if r["cfg"]["bias"] == "on" else "off"][r["div_kind"] or "none"] += 1
-            pairs = defaultdict(int)
-            for r in runs:
-                if r["cfg"]["bias"] != "on":
-                    continue
-                o = ix.get((d, False, q, r["cfg"]["lr"], r["cfg"]["seed"]))
-                if o is not None and r["diverged"] != o["diverged"]:
-                    pairs["on_only" if r["diverged"] else "off_only"] += 1
+            x = div_summary(runs, lambda r: ix.get((d, False, q, r["cfg"]["lr"], r["cfg"]["seed"])), prng)
+            if note:
+                x["caveat"] = note
             k = f"d={d},qk={'on' if q else 'off'}"
-            res["divergence"][k] = {"obs_off_minus_on": obs, "p": p, "kinds": {b: dict(v) for b, v in kinds.items()},
-                                    "pairs": dict(pairs), "n": len(runs)}
-            say(f"  {k}: {len(runs)}런, 없음−있음 발산 {obs:+d}, p = {p if p is None else round(p, 3)} | "
-                f"범주 {res['divergence'][k]['kinds']} | 짝 {dict(pairs)}")
+            res["divergence"][k] = x
+            p = x["p"]
+            say(f"  {k}: {x['n']}런, 없음−있음 발산 {x['obs_off_minus_on']:+d}, p = {p if p is None else round(p, 3)} | "
+                f"범주 {x['kinds']} | 짝 {x['pairs']}{' [§5.2 단서]' if note else ''}")
 
     # 보조: 손실 튐(쓸 만한 학습률), 탐색 지표
     say("\n== 손실 튐(쓸 만한 학습률: 칸 최저 + 0.1 이내) · 탐색 지표 ==")
@@ -460,16 +830,25 @@ def cmd_main(_):
                 for lr in GRID:
                     rr = [ix[(d, b, q, lr, s)] for s in SEEDS if (d, b, q, lr, s) in ix]
                     if rr:
+                        e2 = [x for x in (curve_e2(r) for r in rr) if x is not None]
                         with warnings.catch_warnings():
                             warnings.simplefilter("ignore", RuntimeWarning)     # 모두 NaN인 칸
                             expl[lr] = {
                                 "att_max": float(np.nanmax([r["max_att_logit"] or np.nan for r in rr])),
                                 "resid_max": float(np.nanmax([r["max_resid"] or np.nan for r in rr])),
+                                # 수치적 발산 런은 모델이 NaN이라 뺀다
                                 "sink_frac_end": float(np.nanmean([np.nanmean(np.asarray(r["final_snapshot"]["sink_frac"],
-                                                                                         float)) for r in rr])),
-                                "logz_absmax": float(np.nanmax([r.get("max_logz_abs") or np.nan for r in rr])),   # E2
+                                                                                         float))
+                                                                   for r in rr if r["div_kind"] != "numeric"])),
+                                "logz_absmax": float(np.nanmax([r.get("max_logz_abs") or np.nan for r in rr])),
                                 "logit_max_end": float(np.nanmax([r["final_snapshot"].get("logit_max", np.nan)
                                                                   for r in rr])),
+                                # E2(설계 §5.4): 곡선 파일의 log Z 평균(마지막 유한값의 시드 평균, 유한 최댓값의
+                                # 시드 최대)과 학습 중 최대 출력 logit(시드 최대). 곡선 파일이 없는 런은 뺀다.
+                                "E2_logz_mean_last": agg([x[0] for x in e2], np.mean),
+                                "E2_logz_mean_max": agg([x[1] for x in e2], max),
+                                "E2_logit_max_train": agg([x[2] for x in e2], max),
+                                "E2_n_curves": len(e2),
                                 "fp16_range": sum(bool(r["fp16_range_flag"]) for r in rr),                         # E3
                                 "n_div": sum(r["diverged"] for r in rr), "n": len(rr),
                                 "flags": sum(r["precision_flag"] for r in rr)}
@@ -479,6 +858,10 @@ def cmd_main(_):
                 say(f"  {name}: 쓸 만한 lr {usable} 손실 튐/1k {({k: round(v, 2) for k, v in sp.items()})}")
                 say("     lr별 최대 att logit " + " ".join(f"{lr:g}:{v['att_max']:.3g}" for lr, v in expl.items()))
                 say("     lr별 최대 |log Z| " + " ".join(f"{lr:g}:{v['logz_absmax']:.3g}" for lr, v in expl.items()))
+                say("     lr별 E2 log Z 평균(마지막) " + " ".join(f"{lr:g}:{g3(v['E2_logz_mean_last'])}"
+                                                       for lr, v in expl.items()))
+                say("     lr별 E2 학습 중 최대 logit " + " ".join(f"{lr:g}:{g3(v['E2_logit_max_train'])}"
+                                                       for lr, v in expl.items()))
     res["precision_flag_runs"] = [r["key"] for r in recs if r.get("precision_flag")]
     revs = defaultdict(int)
     for r in recs:
@@ -489,21 +872,122 @@ def cmd_main(_):
     OUT.update(res)
 
 
+# ----------------------------------------------------------------------------
+def cmd_s1(_):
+    """선택 실험 S1(설계 §10, §13.1-7): 학습 위치 임베딩(pos='learned'), 폭 256, QK-norm 없음. 판정하지 않는 보조 결과.
+    bias 있음·없음 칸의 LRS(주 규칙, Wortsman 정의 그대로), ΔB(98.3% 부트스트랩 + 시드별 t 구간, 범주는 본 실험 Q1과
+    같은 규칙), Q4(95%)를 RoPE 폭 256 QK-norm 없음 칸과 나란히 낸다. ΔB(S1) − ΔB(RoPE)는 점추정만(탐색).
+    같은 (bias, 학습률, 시드)에서 step 시간 중앙값(train_ms_per_step_median, 없는 옛 기록은 train_ms_per_step)을
+    비교하고, S1 발산 비율은 층화 순열 검정을 한다. 부트스트랩 표본은 cmd_main의 첫 표본(시드 0 생성기의 첫 뽑기)과
+    같아서, 본 실험 폭 256 칸이 차 있으면 RoPE 쪽 구간이 main 출력과 같다."""
+    recs = load(pred=lambda r: is_main(r, pos="learned") or is_main(r))
+    sel = {pos: [r for r in recs if r["cfg"]["pos"] == pos and r["cfg"]["d"] == 256 and r["cfg"]["qk"] == "off"]
+           for pos in ("learned", "rope")}
+    ix = {"S1": index(sel["learned"]), "RoPE": index(sel["rope"])}
+    idx = np.random.default_rng(0).integers(0, len(SEEDS), size=(B_BOOT, len(GRID), len(SEEDS)))
+    keys = [TF, FF]
+    res = {"note": "판정하지 않는 보조 결과(설계 §13.1-7)", "n_runs": {"S1": len(sel["learned"]), "RoPE": len(sel["rope"])}}
+    say("== S1(학습 위치 임베딩, 폭 256, QK-norm 없음) · 판정하지 않는 보조 결과(설계 §13.1-7) ==")
+    for side_name, sx in ix.items():
+        M = rule_stats(sx, 256, keys, idx, value)
+        W = rule_stats(sx, 256, keys, idx, value_w)
+        o = {"LRS": {cell_name(k): M["L"].get(k) for k in keys},
+             "LRS_wortsman": {cell_name(k): W["L"].get(k) for k in keys}}
+        for name, st in (("dB", M), ("dB_wortsman", W)):
+            x = compare(st, FF, TF, LEV3)
+            if x is not None:
+                cat = category(x[0]["ci"], x[1]["ci"])
+                o[name] = {**x[0], "category": cat, "verdict": "(판정 아님, 설계 §13.1-7) " + Q1_TEXT[cat]}
+                o[name + "_t"] = x[1]
+        x, t = q4_of(M, FF, TF)
+        if x is not None:
+            o["Q4"], o["Q4_t"] = {**x, "verdict": "(판정 아님, 설계 §13.1-7) " + x["verdict"]}, t
+        res[side_name] = o
+        say(f"\n[{side_name}] {len(sx)}런, 칸 완성 {sum(k in M['L'] for k in keys)}/2")
+        for k in keys:
+            say(f"  LRS {cell_name(k)}: {g4(M['L'].get(k))} (Wortsman 정의 그대로 {g4(W['L'].get(k))})")
+        for name, label in (("dB", "ΔB"), ("dB_wortsman", "ΔB(Wortsman 정의 그대로)")):
+            if name in o:
+                t = o[name + "_t"]
+                say(f"  {label}: {fmt_ci(o[name]['est'], o[name]['ci'])} ({o[name]['level']:.1%}) | 시드별 t "
+                    f"{fmt_ci(t['est'], t['ci'])} → {o[name]['verdict']}")
+        if "Q4" in o:
+            say(f"  Q4 최적 loss 차이: {fmt_ci(o['Q4']['est'], o['Q4']['ci'])} | 시드별 t "
+                f"{fmt_ci(o['Q4_t']['est'], o['Q4_t']['ci'])} → {o['Q4']['verdict']}")
+    say("")
+    for name, label in (("dB", "ΔB"), ("dB_wortsman", "ΔB(Wortsman 정의 그대로)")):
+        if name in res["S1"] and name in res["RoPE"]:
+            res[name + "_S1_minus_RoPE"] = res["S1"][name]["est"] - res["RoPE"][name]["est"]
+            say(f"{label}: S1 − RoPE (점추정, 탐색) {res[name + '_S1_minus_RoPE']:+.4f}")
+
+    # step 시간: 같은 (bias, 학습률, 시드)의 S1과 RoPE
+    def ms(r):
+        v = r.get("train_ms_per_step_median")
+        return (v, False) if v is not None else (r.get("train_ms_per_step"), True)
+    pairs = []
+    for (d, b, q, lr, s), r1 in sorted(ix["S1"].items()):
+        r0 = ix["RoPE"].get((d, b, q, lr, s))
+        if r0 is None:
+            continue
+        (m1, f1), (m0, f0) = ms(r1), ms(r0)
+        if not m1 or not m0:
+            continue
+        pairs.append({"bias": "on" if b else "off", "lr": lr, "seed": s, "S1_ms": m1, "RoPE_ms": m0,
+                      "ratio": m1 / m0, "mean_fallback": f1 or f0,
+                      "both_converged": not r1["diverged"] and not r0["diverged"]})
+
+    def summ(ps):
+        if not ps:
+            return None
+        return {"n": len(ps), "ratio_median": float(np.median([p["ratio"] for p in ps])),
+                "S1_ms_median": float(np.median([p["S1_ms"] for p in ps])),
+                "RoPE_ms_median": float(np.median([p["RoPE_ms"] for p in ps]))}
+    res["step_time"] = {"all": summ(pairs), "bias_on": summ([p for p in pairs if p["bias"] == "on"]),
+                        "bias_off": summ([p for p in pairs if p["bias"] == "off"]),
+                        "both_converged": summ([p for p in pairs if p["both_converged"]]),
+                        "n_mean_fallback": sum(p["mean_fallback"] for p in pairs), "pairs": pairs}
+    say("\n== step 시간(같은 bias·학습률·시드, S1 ÷ RoPE) ==")
+    for k in ("all", "bias_on", "bias_off", "both_converged"):
+        x = res["step_time"][k]
+        say(f"  {k}: " + ("짝 없음" if x is None else
+                          f"{x['n']}쌍, 비율 중앙값 {x['ratio_median']:.3f} (S1 {x['S1_ms_median']:.1f} ms, "
+                          f"RoPE {x['RoPE_ms_median']:.1f} ms)"))
+    say(f"  중앙값이 없어 평균 step 시간으로 대신한 짝: {res['step_time']['n_mean_fallback']}")
+
+    say("\n== S1 같은 학습률 발산 비율(보강 포함) · 층화 순열 검정 20,000회 ==")
+    if sel["learned"]:
+        x = div_summary(sel["learned"], lambda r: ix["S1"].get((256, False, False, r["cfg"]["lr"], r["cfg"]["seed"])),
+                        np.random.default_rng(1))
+        res["divergence"] = x
+        p = x["p"]
+        say(f"  S1: {x['n']}런, 없음−있음 발산 {x['obs_off_minus_on']:+d}, p = {p if p is None else round(p, 3)} | "
+            f"범주 {x['kinds']} | 짝 {x['pairs']}")
+    else:
+        say("  S1 기록 없음")
+    OUT.update(res)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(required=True)
-    for name, f in (("noise", cmd_noise), ("gate", cmd_gate), ("p2", cmd_p2), ("main", cmd_main)):
+    for name, f in (("noise", cmd_noise), ("gate", cmd_gate), ("p2", cmd_p2), ("main", cmd_main), ("s1", cmd_s1)):
         p = sub.add_parser(name)
         p.set_defaults(f=f, name=name)
         if name == "noise":
             p.add_argument("--pair", default="p0noise_c,p0noise_d", help="비교할 두 결과 태그")
         if name == "gate":
             p.add_argument("--precision", choices=("fp16", "fp32"), default="fp16")
+            p.add_argument("--out", default=None, help="결과 파일 이름(results_lm/<NAME>.json). 기본 analysis_gate_<정밀도>")
     a = ap.parse_args()
     a.f(a)
     RES.mkdir(parents=True, exist_ok=True)
-    out_name = f"analysis_gate_{a.precision}" if a.name == "gate" else f"analysis_{a.name}"
-    (RES / f"{out_name}.json").write_text(json.dumps(OUT, ensure_ascii=False, indent=1, default=str),
+    if a.name == "gate":
+        out_name = a.out or f"analysis_gate_{a.precision}"
+    else:
+        out_name = f"analysis_{a.name}"
+    if out_name.endswith(".json"):
+        out_name = out_name[:-len(".json")]
+    (RES / f"{out_name}.json").write_text(json.dumps(finite(OUT), ensure_ascii=False, indent=1, default=str),
                                           encoding="utf-8")
 
 
