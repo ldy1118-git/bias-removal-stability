@@ -6,8 +6,9 @@ watch_gate.py와 따로 도는 프로세스다(지금 도는 watch_gate.py는 �
 - 300초마다 확인한다. 남은 일 = 결과 없는 계획 key(표식 제외), 또는 경계 보강의 마지막 단계(seeds, 항목이나 표식)가
   계획에 아직 없는 본 실험 묶음(큐가 보강이나 표식을 덧붙여야 끝난다).
 - 남은 일이 있는데 큐가 죽어 있으면 다시 띄운다. 최대 6번, 간격 30분 이상(다시 띄우면 큐의 실패 기록이 풀려서
-  늘 실패하는 런도 다시 돌기 때문). 상한에 걸리면 더 띄우지 않고 감시만 한다. STOP_LM이 있으면 띄우지 않고 횟수도
-  세지 않는다.
+  늘 실패하는 런도 다시 돌기 때문). 상한에 걸리면 더 띄우지 않고 감시만 한다. 일시적인 장애로 두 곳에서 실패한
+  key는 큐가 살아 있는 동안에도 4시간 뒤 한 번 더 돈다(queue_lm.py 머리말의 '실패'). STOP_LM이 있으면 띄우지 않고
+  횟수도 세지 않는다.
 - 남은 일이 없고 큐와 watch_gate.py가 모두 죽어 있으면 끝난다(watch_gate.py가 살아 있으면 본 실험 계획이 나중에
   들어올 수 있어서 기다린다).
 - 6시간마다 상태를 한 줄 남긴다. 하나만 뜬다(results_lm/supervise.lock). 로그: logs_lm/supervise.log
@@ -43,7 +44,10 @@ def log(msg: str):
         with open(LOGS / "supervise.log", "a", encoding="utf-8") as f:
             f.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
     except Exception as e:      # 로그를 못 써도 감시는 이어 간다(stdout 로그에는 남는다)
-        print(f"로그 쓰기 실패 {e!r}: {msg}", flush=True)
+        try:
+            print(f"로그 쓰기 실패 {e!r}: {msg}", flush=True)
+        except Exception:       # 디스크가 가득 차면 stdout 쓰기도 실패한다(감시자를 잃지 않게 삼킨다)
+            pass
 
 
 def pgrep(pattern: str):

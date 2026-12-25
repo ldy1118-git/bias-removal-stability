@@ -593,9 +593,11 @@ def width_stats(ix, d, V, complete, idx):
             if x is not None:
                 w[grp][name] = {**x[0], "t": x[1]}
     # 양성 대조(§5.2)와 Q1 범주를 세 값 규칙으로 구한다. 양성 대조가 규칙에 따라 갈리면 그 크기는 검출력 없음.
-    pw, c1 = {}, {}
+    pw, c1, pcm = {}, {}, None
     for rn, st in (("main", M), ("wortsman", W), ("unigram", U)):
         x = compare(st, FT, FF, 0.95)
+        if rn == "main":
+            pcm = x
         pw[rn] = bool(x is not None and x[0]["ci"][1] < 0 and x[1]["ci"][1] < 0)
         x = compare(st, FF, TF, LEV3)
         c1[rn] = category(x[0]["ci"], x[1]["ci"]) if x is not None else None
@@ -604,6 +606,15 @@ def width_stats(ix, d, V, complete, idx):
     w.update({"power_confirmed": power, "power_main": pw["main"], "power_robust": robust, "power_by_rule": pw})
     if not robust:
         w["power_note"] = "양성 대조 판정이 실패 런 값 규칙에 민감"
+    if not power:       # 검출력이 없는 이유(2026-12-25 최종 검증: 전체 단서 문구가 이유를 틀리게 적던 것을 고침)
+        if pcm is None:
+            w["power_reason"] = "양성 대조 계산 불가(칸 미완료)"
+        elif not pcm[0]["ci"][1] < 0:
+            w["power_reason"] = "주 규칙 부트스트랩 구간이 0 아래 아님"
+        elif not pcm[1]["ci"][1] < 0:
+            w["power_reason"] = "주 규칙 시드별 t 구간이 0 아래 아님(부트스트랩 구간만 0 아래)"
+        else:
+            w["power_reason"] = "실패 런 값 규칙에 민감(주 규칙은 두 구간 모두 0 아래)"
     if "PC_dQ_bias_off" in w and M["L"].get(FF):
         w["PC_dQ_rel"] = w["PC_dQ_bias_off"]["est"] / M["L"][FF]
     # Q1(98.3%): 범주가 규칙에 따라 갈리면 판정 보류. 검출력이 없는 크기는 §13.1-1.
@@ -641,9 +652,13 @@ def width_stats(ix, d, V, complete, idx):
         if x is not None:
             name = f"Q4_best_qk_{'on' if q else 'off'}"
             w[name], w[name + "_t"] = x, t
-    # 해석 메모: bias 없음 쪽 검출력은 없는데 bias 있음 쪽 ΔQ는 두 구간 모두 0 아래
+    # 해석 메모: bias 없음 쪽 검출력은 없는데 bias 있음 쪽 ΔQ는 두 구간 모두 0 아래(§13.3-5). bias 없음 쪽 양성 대조를
+    # 계산하지 못했으면(칸 미완료) 메모의 전제가 없으므로 사실만 적는다(2026-12-25 최종 검증)
     if not power and "dQ_bias_on" in w and w["dQ_bias_on"]["ci"][1] < 0 and w["dQ_bias_on_t"]["ci"][1] < 0:
-        w["note_bias_on_pc"] = NOTE_BIAS_ON
+        if "PC_dQ_bias_off" in w:
+            w["note_bias_on_pc"] = NOTE_BIAS_ON
+        else:
+            w["note_bias_on_pc_partial"] = "bias 있음 쪽 ΔQ만 계산됨(bias 없음 쪽 칸 미완료), §13.3-5 메모는 남기지 않음"
     # 민감도(2026-12-25 재검토, 설계 §11): 폭 256은 관문 런(시드 0)을 뺀 시드 1·2만의 점추정(구간 없음, 판정에 쓰지 않음)
     if d == 256:
         cols = [SEEDS.index(1), SEEDS.index(2)]
@@ -678,7 +693,8 @@ def width_lines(d, w):
                        f"{fmt_ci(t['est'], t['ci'])}{tag if w[k].get('caveat') else ''}")
     pw = w["power_by_rule"]
     out.append(f"  검출력 확인: {w['power_confirmed']} (주 규칙 {pw['main']}, Wortsman 정의 그대로 {pw['wortsman']}, "
-               f"유니그램 대체 {pw['unigram']}){' | ' + w['power_note'] if w.get('power_note') else ''}")
+               f"유니그램 대체 {pw['unigram']}){' | ' + w['power_note'] if w.get('power_note') else ''}"
+               f"{' | 검출력 없음 이유: ' + w['power_reason'] if w.get('power_reason') else ''}")
     if "PC_dQ_rel" in w:
         out.append(f"  ΔQ 상대 크기(ΔQ / LRS(bias 없음, QK없음)): {w['PC_dQ_rel']:+.3f}")
     if "Q1_verdict" in w:
@@ -726,6 +742,8 @@ def width_lines(d, w):
                    f"상호작용 {g4(s['interaction'])}")
     if "note_bias_on_pc" in w:
         out.append(f"  메모: {w['note_bias_on_pc']}")
+    if "note_bias_on_pc_partial" in w:
+        out.append(f"  참고: {w['note_bias_on_pc_partial']}")
     return out
 
 
@@ -756,9 +774,11 @@ def cmd_main(_):
     res["any_power"] = any_power
     note = None
     if res["widths"] and not any_power:
-        note = "[양성 대조가 어느 크기에서도 0 아래가 아니어서 bias 안정성 결론을 내리지 않음(설계 §5.2)] "
+        note = "[검출력이 확인된 크기가 없어(설계 §5.2·§13.3-1·§13.3-2) bias 안정성 결론을 내리지 않음] "
         res["stability_caveat"] = note
+        res["power_reasons"] = {d: w.get("power_reason") for d, w in res["widths"].items()}
         say("\n" + note)
+        say("  크기별 이유: " + ", ".join(f"폭 {d} {r}" for d, r in res["power_reasons"].items()))
         for w in res["widths"].values():
             if "Q1_verdict" in w:
                 w["Q1_verdict"] = note + w["Q1_verdict"]
@@ -784,16 +804,61 @@ def cmd_main(_):
     for x in near:
         say(f"  {x['key']} | 발산 {x['div_kind']} | 마지막 500 step 평균 {x['train_last500']:.4f}")
 
-    # Q3: 크기 경향
+    # Q3: 크기 경향. §13.3-1·§13.3-2를 적용한다(2026-12-25 최종 검증, 본 실험 결과를 열기 전): 가장 큰 크기의 ΔB는
+    # Q1 범주(두 구간이 같은 쪽으로 0을 뺌)로 보고, 단조성과 범주를 세 실패 런 값 규칙으로 각각 구해 갈리면 판정 보류.
     dbs = [(d, res["widths"][d]["Q1_dB_qk_off"]) for d in WIDTHS if d in res["widths"] and "Q1_dB_qk_off" in res["widths"][d]]
     if len(dbs) == 3:
         e = [x["est"] for _, x in dbs]
-        mono = (e[0] < 0 and e[1] < e[0] and e[2] < e[1]) or (e[0] > 0 and e[1] > e[0] and e[2] > e[1])
+
+        def monotone(es):
+            return (es[0] < 0 and es[1] < es[0] and es[2] < es[1]) or (es[0] > 0 and es[1] > es[0] and es[2] > es[1])
+
+        def mono_dir(es):       # 단조 방향: -1 낮춤 쪽, +1 높임 쪽, 0 단조 아님
+            return -1 if (es[0] < 0 and es[1] < es[0] and es[2] < es[1]) else (
+                1 if (es[0] > 0 and es[1] > es[0] and es[2] > es[1]) else 0)
+
+        def q3_one(es, c):
+            return bool(monotone(es) and c in ("lower", "higher") and ((c == "lower") == (es[2] < 0)))
+        mono = monotone(e)
         last = dbs[-1][1]["ci"]
+        cr = res["widths"][dbs[-1][0]]["Q1_category_by_rule"]
+        es_r = {"main": e}
+        for rn, grp in (("wortsman", "sens_wortsman"), ("unigram", "sens_unigram")):
+            try:
+                es_r[rn] = [res["widths"][d][grp]["dB_qk_off"]["est"] for d, _ in dbs]
+            except (KeyError, TypeError):
+                es_r[rn] = None         # 그 규칙으로 ΔB를 계산하지 못함 → 규칙 일치를 확인할 수 없음(보류)
+        by_rule = {rn: None if es_r[rn] is None else q3_one(es_r[rn], cr[rn]) for rn in es_r}
+        # 규칙 일치는 참/거짓이 아니라 (단조 방향, 가장 큰 크기의 범주)로 비교한다(§13.3-9 둘째 항목, 2026-12-25 3차 검증:
+        # 규칙마다 경향 방향이 반대여도 참/거짓이 같으면 '일치'로 보던 것을 고침)
+        sig = {rn: None if es_r[rn] is None else (mono_dir(es_r[rn]), cr[rn]) for rn in es_r}
+        robust = len(set(sig.values())) == 1
+        trend = bool(by_rule["main"] and robust and any_power)
+        nopow = [d for d, _ in dbs if not res["widths"][d].get("power_confirmed")]
+        if trend:
+            why = None
+        elif not robust:        # 규칙에 따라 갈리면 주 규칙의 이유보다 먼저 보류를 쓴다(Q1과 같은 방식)
+            why = f"판정 보류(실패 런 값 규칙에 민감): 규칙별 (단조 방향, 범주) {sig}"
+        elif not mono:
+            why = "주 규칙에서 단조 아님"
+        elif cr["main"] in ("boot_only_lower", "boot_only_higher"):
+            why = "가장 큰 크기가 부트스트랩 구간만 0을 뺌(시드별 t 구간은 0 포함이나 반대쪽)"
+        elif not by_rule["main"]:
+            why = f"가장 큰 크기의 Q1 범주가 {cr['main']}(경향 조건 불충족)"
+        else:
+            why = "검출력이 확인된 크기가 없음(§5.2)"
         res["Q3"] = {"dB": e, "monotone": mono, "largest_excludes_0": not (last[0] <= 0 <= last[1]),
-                     "trend": mono and not (last[0] <= 0 <= last[1]) and any_power}
-        say(f"\nQ3: ΔB {['%+.4f' % x for x in e]} 단조 {mono}, 가장 큰 크기 구간이 0 제외 "
-            f"{res['Q3']['largest_excludes_0']} → 경향 {'있음' if res['Q3']['trend'] else '말하지 않음'}")
+                     "largest_category": cr["main"], "by_rule": by_rule, "sig": sig, "rule_robust": robust,
+                     "widths_without_power": nopow, "trend": trend, "why_not": why}
+        txt = "있음" if trend else "말하지 않음"
+        if nopow and any_power:   # §13.1-1: 검출력이 없는 크기가 섞였으면 경향 여부와 상관없이 단서(모두 없으면 6번 단서만)
+            res["Q3"]["caveat_power"] = f"폭 {', '.join(str(d) for d in nopow)}에서는 양성 대조를 검출하지 못했다"
+            txt += f" ({res['Q3']['caveat_power']})"
+        if note:
+            res["Q3"]["caveat"] = note
+        say(f"\nQ3: ΔB {['%+.4f' % x for x in e]} 단조 {mono}, 가장 큰 크기 범주 {cr['main']}(부트스트랩 구간만 보면 "
+            f"0 제외 {res['Q3']['largest_excludes_0']}), 규칙별 {by_rule} → 경향 {txt}"
+            f"{'; ' + why if why else ''}{' [§5.2 단서]' if note else ''}")
 
     # 보조: 발산 비율(보강 런 포함), 범주, 짝 단위
     say("\n== 같은 학습률 발산 비율(보강 포함) · 층화 순열 검정 20,000회 ==")
