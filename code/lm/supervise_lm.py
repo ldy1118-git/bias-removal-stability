@@ -32,6 +32,8 @@ POLL_S = 300
 RESTART_MAX = 6
 RESTART_GAP_S = 30 * 60
 STATUS_S = 6 * 3600
+# 큐 슬롯. 2026-12-30 GPU 4~7번을 더했다(다른 사용자 실험이 끝나 비었고 사용자가 정함, 같은 V100-SXM2-32GB. 설계 §11).
+SLOTS = "0,1,2,3,4,5,6,7"
 USER = os.environ.get("USER", "")
 GATE_FINAL = "analysis_gate_fp32_final"
 GATE_KEYS = [run_key(256, b, qk, lr, 0, precision="fp32")
@@ -70,10 +72,10 @@ def gate_alive():
 
 
 def start_queue():
-    """watch_gate.start_queue와 같은 명령으로 큐를 띄운다."""
+    """watch_gate.start_queue와 같은 명령으로 큐를 띄운다(슬롯만 SLOTS, 12-30부터 GPU 0~7)."""
     env = dict(os.environ, PYTHONWARNINGS="ignore")
     with open(LOGS / "queue_stdout.log", "a", encoding="utf-8") as out:
-        subprocess.Popen([sys.executable, str(ROOT / "code" / "lm" / "queue_lm.py"), "run", "--slots", "0,1,2,3",
+        subprocess.Popen([sys.executable, str(ROOT / "code" / "lm" / "queue_lm.py"), "run", "--slots", SLOTS,
                           "--polite", "--min-free-gb", "18"], cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, start_new_session=True)
 
