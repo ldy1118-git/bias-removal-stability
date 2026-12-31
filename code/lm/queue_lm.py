@@ -40,6 +40,11 @@
   않으면 멈춘 런으로 보고 끝낸다(실패로 센다). 일시정지 중에는 세지 않고, 재개하면 처음부터 다시 센다. 큐가 SIGTERM을
   보낸 런(멈춤·양보)이 2분 안에 끝나지 않으면 프로세스 그룹에 SIGKILL을 보내고, 그 뒤 5분 안에도 끝나지 않으면
   기다리지 않는다. 신호는 큐 로그보다 먼저 보낸다(로그 쓰기가 실패해도 런을 끝내게).
+- GPU 비워 두기(2026-12-31 추가, 설계 §11): 설정 파일 reserve_gpus.json(서버에만 두고 저장소에는 넣지 않는다)이 있으면
+  켜진다. 거기 적은 사용자가 새로 접속하거나(systemd-logind 세션. 설정할 때 이미 있던 세션은 뺀다) 어느 GPU에서든
+  프로세스를 띄우면, 적은 GPU에서 도는 우리 런을 끝내고(실패로 세지 않고 나중에 다시 돈다. 큐 밖 런도 끝낸다) 새 런을
+  잡지 않는다. 새 접속과 GPU 사용이 모두 없어진 지 quiet_s(기본 600초)가 지나면 다시 쓴다. 감지가 실패하면 직전 상태를
+  유지한다. 끄려면 설정 파일을 지우거나 이름을 바꾼다(20초 안에 반영). 상태 확인: queue_lm.py reserve
 """
 from __future__ import annotations
 
@@ -88,6 +93,10 @@ KILL_WAIT_S = 120           # 우리가 SIGTERM을 보낸 런(양보·멈춤)이
 KILLED_WAIT_S = 300         # SIGKILL 뒤에도 이만큼 안에 끝나지 않으면(D 상태 등) 기다리지 않는다
 RETRY = "retry"             # next_job: 도는 train.py를 확인하지 못해 이번에는 런을 잡지 않음
 STALLED = "stalled"         # watch_polite: 멈춘 런으로 보고 끝냄
+RESERVE_CFG = ROOT / "reserve_gpus.json"    # GPU 비워 두기 설정(머리말). 없으면 꺼짐
+RESERVE_CHECK_S = 20        # 감지 결과를 이만큼 다시 쓴다(작업자 여럿이 30초마다 부르므로)
+RESERVE_QUIET_S = 600       # 설정에 quiet_s가 없을 때: 새 접속·GPU 사용이 없어진 뒤 이만큼 지나면 다시 쓴다
+ORPHAN_MIN_AGE_S = 60       # 이보다 젊은 train.py는 큐 밖 런으로 보지 않는다(막 띄워 mine에 들어가기 전인 런을 건드리지 않게)
 
 
 def items(group, stage, lrs, seeds, d, qks=(False, True), biases=(True, False), **extra):
@@ -449,6 +458,19 @@ def watch_polite(pr, gpu, tag, a, say, paused=None):
                 except Exception:
                     pass
                 return STALLED
+        if gpu in RSV.current(say):     # GPU 비워 두기(머리말): 양보와 같이 끝내고 나중에 다시 돈다
+            try:        # 신호를 먼저 보낸다(로그 쓰기가 실패해도 비운다)
+                if stopped:
+                    os.killpg(pr.pid, signal.SIGCONT)
+                os.killpg(pr.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            paused.pop(pr.pid, None)
+            try:
+                say(f"[yield] {tag} GPU {gpu} 비워 두기 → 우리 런 중단(다시 돈다)")
+            except Exception:
+                pass
+            return True
         st = gpu_state(gpu, exclude={pr.pid})
         too_long = stopped and time.time() - t_stop > PAUSE_MAX_S
         if st is not None:
@@ -538,6 +560,140 @@ def release_paused_orphans(say):
         else:
             why = "재개(큐 밖 런으로 끝까지 돈다)"
         say(f"[orphan] 일시정지된 채 남은 런 pgid {pgid} {tag}: {why}")
+
+
+def reserve_cfg():
+    """GPU 비워 두기 설정. 파일이 없거나 읽히지 않으면 None(꺼짐)."""
+    try:
+        with open(RESERVE_CFG, encoding="utf-8") as f:
+            c = json.load(f)
+        return {"users": {str(u) for u in c["users"]}, "gpus": frozenset(int(g) for g in c["gpus"]),
+                "base": {str(s) for s in c.get("baseline_sessions", [])},
+                "quiet": float(c.get("quiet_s", RESERVE_QUIET_S))}
+    except Exception:
+        return None
+
+
+def reserve_signals(cfg):
+    """비워 둘 이유 목록(없으면 빈 목록). 확인이 안 되면 예외. 사용자 이름은 로그에 적지 않는다.
+    ① 지정 사용자의 새 접속 세션(설정할 때 있던 세션 빼고, 상태가 closing이 아닌 것. closing은 접속을 끊고 남은
+    프로세스만 있는 세션이다) ② 어느 GPU에서든 지정 사용자의 프로세스."""
+    why = []
+    r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True,
+                       errors="replace", timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"loginctl list-sessions rc={r.returncode}")
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) < 3 or f[2] not in cfg["users"] or f[0] in cfg["base"]:
+            continue
+        s = subprocess.run(["loginctl", "show-session", f[0], "-p", "State"], capture_output=True, text=True,
+                           errors="replace", timeout=30)
+        if s.returncode != 0:       # 그 사이에 없어진 세션
+            continue
+        state = s.stdout.strip().partition("=")[2]
+        if state != "closing":
+            why.append(f"지정 사용자의 새 접속 세션 {f[0]}({state or '상태 모름'})")
+    r = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], capture_output=True,
+                       text=True, errors="replace", timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"nvidia-smi rc={r.returncode}")
+    for pid in r.stdout.split():
+        if not pid.isdigit():
+            continue
+        user = subprocess.run(["ps", "-o", "user=", "-p", pid], capture_output=True, text=True,
+                              timeout=30).stdout.strip()
+        if user in cfg["users"]:
+            why.append(f"지정 사용자의 GPU 프로세스 pid {pid}")
+    return why
+
+
+class Reserve:
+    """GPU 비워 두기 상태(머리말). current()는 지금 비워 둘 GPU 집합을 돌려주고 예외를 내지 않는다."""
+
+    def __init__(self, cfg_fn=reserve_cfg, sig_fn=reserve_signals, clock=time.time):
+        self.cfg_fn, self.sig_fn, self.clock = cfg_fn, sig_fn, clock
+        self.lock = threading.Lock()
+        self.on, self.gpus = False, frozenset()
+        self.t_check = self.t_seen = self.t_fail_log = -1e18
+
+    def current(self, say):
+        with self.lock:
+            try:
+                now = self.clock()
+                if now - self.t_check < RESERVE_CHECK_S:
+                    return self.gpus if self.on else frozenset()
+                self.t_check = now
+                cfg = self.cfg_fn()
+                if cfg is None:
+                    if self.on:
+                        self.on = False
+                        say(f"[reserve] 설정 파일 없음 → 비워 두기 끝, GPU {sorted(self.gpus)} 다시 씀")
+                    return frozenset()
+                try:
+                    why = self.sig_fn(cfg)
+                except Exception as e:
+                    why = None
+                    if now - self.t_fail_log >= 600:
+                        self.t_fail_log = now
+                        say(f"[reserve] 감지 실패 {e!r} → 직전 상태 유지(비워 두는 중 {self.on})")
+                if why:
+                    self.t_seen = now
+                    if not self.on or cfg["gpus"] != self.gpus:
+                        self.on, self.gpus = True, cfg["gpus"]
+                        say(f"[reserve] {'; '.join(why)[:300]} → GPU {sorted(self.gpus)} 비워 둠"
+                            "(우리 런 끝냄, 새 런 안 잡음)")
+                elif why is not None and self.on and now - self.t_seen >= cfg["quiet"]:
+                    self.on = False
+                    say(f"[reserve] 새 접속·GPU 사용 없이 {cfg['quiet'] / 60:.0f}분 → GPU {sorted(self.gpus)} 다시 씀")
+                return self.gpus if self.on else frozenset()
+            except Exception:
+                return self.gpus if self.on else frozenset()
+
+
+RSV = Reserve()
+
+
+def reserve_orphan_groups(ps_out, kids, gpus):
+    """ps 출력(pid pgid etimes args)에서 비워 둘 GPU의 큐 밖 우리 train.py 프로세스 그룹 [(pgid, 태그, GPU)].
+    이 큐가 띄운 런(kids, pgid = pid)과 ORPHAN_MIN_AGE_S보다 젊은 그룹은 뺀다."""
+    groups = {}
+    for line in ps_out.splitlines():
+        f = line.split(None, 3)
+        if len(f) < 4 or "code/lm/train.py" not in f[3]:
+            continue
+        try:
+            pgid, age = int(f[1]), int(f[2])
+        except ValueError:
+            continue
+        g = groups.setdefault(pgid, [0, f[3]])
+        g[0] = max(g[0], age)
+    out = []
+    for pgid, (age, args) in sorted(groups.items()):
+        if pgid in kids or age < ORPHAN_MIN_AGE_S:
+            continue
+        t = args.split()
+        tag = t[t.index("--tag") + 1] if "--tag" in t[:-1] else None
+        m = re.search(r"_g(\d+)_s\d+$", tag or "")
+        if m and int(m.group(1)) in gpus:
+            out.append((pgid, tag, int(m.group(1))))
+    return out
+
+
+def cmd_reserve(a):
+    """GPU 비워 두기 설정과 지금 감지되는 이유를 보여 준다(아무것도 바꾸지 않는다)."""
+    cfg = reserve_cfg()
+    if cfg is None:
+        print(f"설정 파일 없음 또는 읽기 실패({RESERVE_CFG}) → 꺼짐")
+        return
+    print(f"켜짐: GPU {sorted(cfg['gpus'])}, 지정 사용자 {len(cfg['users'])}명, 뺄 세션 {sorted(cfg['base'])}, "
+          f"조용 시간 {cfg['quiet']:.0f}초")
+    try:
+        why = reserve_signals(cfg)
+    except Exception as e:
+        print(f"감지 실패: {e!r}")
+        return
+    print("지금 비워 둘 이유: " + ("; ".join(why) if why else "없음"))
 
 
 def cmd_run(a):
@@ -748,6 +904,12 @@ def cmd_run(a):
                     if not has_work():
                         time.sleep(30)      # 런이 끝나거나 감시 스크립트가 계획을 넣으면 할 일이 생긴다
                         continue
+                    if gpu in RSV.current(say):     # GPU 비워 두기(머리말): 새 런을 잡지 않는다
+                        if waited % 20 == 0:
+                            say(f"[wait] {tag} GPU {gpu} 비워 두는 중")
+                        waited += 1
+                        time.sleep(60)
+                        continue
                     if a.polite:        # 자기 GPU를 쓸 수 있을 때만 런을 잡는다(잡은 채 기다리면 다른 GPU가 못 돌린다)
                         with lock:
                             ex = frozenset(mine)
@@ -847,9 +1009,56 @@ def cmd_run(a):
         finally:
             say(f"[exit] {tag} {why}")
 
+    def reserve_enforcer():
+        """30초마다: 비워 둘 GPU에서 도는 큐 밖 우리 train.py(큐를 다시 띄우기 전에 시작한 런 등)를 끝낸다(나중에 다시
+        돈다). 이 큐가 띄운 런은 watch_polite가 끝낸다. SIGTERM 뒤 KILL_WAIT_S 안에 안 끝나면 SIGKILL."""
+        sent, t_err = {}, -1e18      # pgid → SIGTERM 보낸 시각
+        while True:
+            time.sleep(30)
+            try:
+                gpus = RSV.current(say)
+                now = time.time()
+                for pgid, t in list(sent.items()):
+                    try:
+                        os.killpg(pgid, 0)
+                    except OSError:
+                        sent.pop(pgid, None)        # 끝났다
+                        continue
+                    if now - t > KILL_WAIT_S:
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        sent.pop(pgid, None)
+                        say(f"[reserve] 큐 밖 런 pgid {pgid} SIGTERM 뒤 {KILL_WAIT_S}초 안에 안 끝남 → SIGKILL")
+                if not gpus:
+                    continue
+                with lock:
+                    kids = set(mine)
+                out = subprocess.run(["ps", "-u", ME, "-o", "pid=,pgid=,etimes=,args="], capture_output=True,
+                                     text=True, errors="replace", timeout=30).stdout
+                for pgid, tag, g in reserve_orphan_groups(out, kids, gpus):
+                    if pgid in sent:
+                        continue
+                    for s in (signal.SIGCONT, signal.SIGTERM):
+                        try:
+                            os.killpg(pgid, s)
+                        except OSError:
+                            pass
+                    sent[pgid] = now
+                    say(f"[reserve] 큐 밖 런 pgid {pgid} {tag}: GPU {g} 비워 두기 → 끝냄(나중에 다시 돈다)")
+            except Exception as e:
+                if time.time() - t_err >= 600:
+                    t_err = time.time()
+                    try:
+                        say(f"[reserve] 큐 밖 런 확인 실패 {e!r}")
+                    except Exception:
+                        pass
+
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, on_signal)
     release_paused_orphans(say)
+    threading.Thread(target=reserve_enforcer, daemon=True).start()
     ths = []
     per = defaultdict(int)
     for gpu in slots:
@@ -881,6 +1090,7 @@ def main():
     q.add_argument("--groups", required=True, help="쉼표로: " + ",".join(PRIO))
     q.set_defaults(f=cmd_plan)
     sub.add_parser("status").set_defaults(f=cmd_status)
+    sub.add_parser("reserve", help="GPU 비워 두기 설정과 지금 감지되는 이유(바꾸지 않음)").set_defaults(f=cmd_reserve)
     q = sub.add_parser("run")
     q.add_argument("--slots", default="0,1,2,3", help="GPU 번호(한 GPU에 여러 런이면 번호를 반복)")
     q.add_argument("--polite", action="store_true", help="다른 사용자가 GPU를 쓰면 일시정지·양보")
