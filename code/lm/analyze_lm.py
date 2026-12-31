@@ -9,6 +9,8 @@
     python code/lm/analyze_lm.py s1       # 선택 실험 S1(학습 위치 임베딩, 설계 §13.1-7): 판정하지 않는 보조 결과
 결과는 화면에 쓰고 results_lm/analysis_<명령>.json(gate는 analysis_gate_<정밀도>.json, --out을 주면 <NAME>.json)에도
 저장한다. JSON의 NaN·Inf는 null로 쓴다. 본 실험 분석은 큐가 쓴 결과 파일(results_<host>_g*_s*.jsonl)만 읽는다.
+2026-12-31(본 실험 결과를 보기 전, 설계 §11) main에 판정에 쓰지 않는 두 가지를 더했다: 손실 튐의 격자 전체 집계,
+회복 실패 기준을 더 엄격하게 바꾼 재판정(STRICT, 곡선 파일의 step별 훈련 loss로 다시 판정).
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ import json
 import math
 import sys
 import warnings
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +35,14 @@ Q4_MARGIN = 0.02        # 최적 학습률 loss 차이가 이 안이면 "실질�
 USABLE = 0.1            # 칸 최저 loss + 이 값 이내 = 쓸 만한 학습률
 H_UNIGRAM = 7.664       # 학습 데이터 유니그램 엔트로피(P0-5). 기록에 값이 없을 때 쓴다
 NEAR_H = 0.1            # 마지막 500 step 평균 훈련 loss가 유니그램 엔트로피에서 이만큼 안이면 문턱 근처 런
+# 더 엄격한 실패 기준 재판정(민감도 분석, 판정에 쓰지 않음. 2026-12-31 본 실험 결과를 보기 전에 정함, 설계 §11).
+# train.py의 회복 실패 판정(이동평균 창 50, 워밍업 뒤 이동평균이 그때까지의 최솟값보다 RECOVER_GAP 이상 높은 상태가
+# RECOVER_STEPS step 이어짐)을 곡선 파일에 저장된 step별 훈련 loss(ce)에 기준만 바꿔 다시 적용한다. 회복 실패와
+# 수치적 발산은 학습을 그 자리에서 멈추므로 기준을 느슨하게 한 재판정은 할 수 없고, 더 엄격한 쪽만 할 수 있다.
+MA_WIN, RECOVER_GAP, RECOVER_STEPS = 50, 2.0, 1000      # train.py와 같아야 한다(주 기준 재현 확인에 쓴다)
+STRICT = (("gap1.0", 1.0, 1000, "높이 1.0·1,000 step"),
+          ("steps500", 2.0, 500, "높이 2.0·500 step"),
+          ("gap1.0_steps500", 1.0, 500, "높이 1.0·500 step"))
 GATE_LRS = (1e-2, 3e-2, 1e-1, 3e-1)
 RESULT_GLOB = "results_*_g*_s*.jsonl"
 OUT: dict = {}
@@ -535,6 +545,165 @@ def agg(vals, f):
     return float(f(vals)) if vals else None
 
 
+# ----------------------------------------------------------------------------
+# 2026-12-31 추가(본 실험 결과를 보기 전, 설계 §11): 격자 전체 손실 튐, 더 엄격한 실패 기준 재판정. 둘 다 판정에 쓰지 않는다.
+# ----------------------------------------------------------------------------
+def load_ce(r):
+    """곡선 파일의 step별 훈련 loss(ce). 파일이 없거나 ce가 없거나 읽지 못하면 None."""
+    rel = r.get("curves")
+    if not rel:
+        return None
+    p = RES / rel
+    if not p.is_file():
+        return None
+    try:
+        with np.load(p) as z:
+            return np.asarray(z["ce"], np.float64) if "ce" in z.files else None
+    except Exception:
+        return None
+
+
+def recovery_step(ce, warmup, gap, steps):
+    """train.py의 회복 실패 판정을 gap·steps만 바꿔 다시 한다. 처음 걸린 step, 안 걸리면 None. NaN·Inf step은
+    이동평균 창에 넣지 않고 연속 횟수도 바꾸지 않는다(train.py와 같음). 합은 train.py처럼 창 안에서 앞에서부터 더한다."""
+    win = deque(maxlen=MA_WIN)
+    min_ma, bad = math.inf, 0
+    for step, c in enumerate(ce.tolist()):
+        if not math.isfinite(c):
+            continue
+        win.append(c)
+        if len(win) == MA_WIN:
+            ma = sum(win) / MA_WIN
+            min_ma = min(min_ma, ma)
+            if step >= warmup and ma >= min_ma + gap:
+                bad += 1
+                if bad >= steps:
+                    return step
+            else:
+                bad = 0
+    return None
+
+
+def strict_flags(recs):
+    """격자 런(7점 × 시드 0~2)마다 STRICT 기준별 실패 여부: 이미 실패한 런은 True, 곡선이 없으면 None, 그 밖은
+    재판정 결과. 주 기준(RECOVER_GAP·RECOVER_STEPS)으로 다시 한 판정이 기록(회복 실패면 그 step, 끝까지 학습한
+    런이면 None)과 같은지도 센다(재현 확인. 수치적 발산 런은 보지 않는다)."""
+    flags = {}
+    chk = {"n_grid": 0, "same": 0, "diff": [], "no_curve": []}
+    names = [s[0] for s in STRICT]
+    for r in recs:
+        c = r["cfg"]
+        if c["lr"] not in GRID or c["seed"] not in SEEDS:
+            continue
+        chk["n_grid"] += 1
+        kind = r["div_kind"]
+        ce = None
+        if kind != "numeric":
+            ce = load_ce(r)
+            if ce is None:
+                chk["no_curve"].append(r["key"])
+            else:
+                got = recovery_step(ce, c["warmup"], RECOVER_GAP, RECOVER_STEPS)
+                want = r["div_step"] if kind == "recovery" else None
+                if got == want:
+                    chk["same"] += 1
+                else:
+                    chk["diff"].append({"key": r["key"], "recorded": want, "replayed": got})
+        if r["diverged"]:
+            flags[r["key"]] = dict.fromkeys(names, True)
+        elif ce is None:
+            flags[r["key"]] = dict.fromkeys(names)
+        else:
+            flags[r["key"]] = {n: recovery_step(ce, c["warmup"], g, s) is not None for n, g, s, _ in STRICT}
+    return flags, chk
+
+
+def strict_width(ix, d, idx, flags, main_w):
+    """한 크기의 엄격한 실패 기준 재판정(판정에 쓰지 않음). 기준마다 새로 실패로 센 격자 런 수(칸별), 양성 대조
+    검출(두 구간 모두 0 아래), Q1 ΔB(98.3%)와 범주, QK 있음 ΔB, Q2 상호작용 범주를 낸다. 새로 실패로 센 런의 값은
+    주 규칙대로 ℓ0. 곡선이 없는 런은 실패로 세지 않는다(재현 확인의 '곡선 없음' 수로 보고). 부트스트랩 표본은 주 분석과 같다."""
+    keys = [TF, TT, FF, FT]
+    out = {}
+    for name, _, _, label in STRICT:
+        def fn(r, name=name):
+            if r["diverged"] or r["val_loss"] is None or (flags.get(r["key"]) or {}).get(name):
+                return r["l0"]
+            return min(r["val_loss"], r["l0"])
+        st = rule_stats(ix, d, keys, idx, fn)
+        new = {}
+        for k in keys:
+            rs = [ix.get((d, k[0], k[1], lr, s)) for lr in GRID for s in SEEDS]
+            new[cell_name(k)] = sum(1 for r in rs if r is not None and not r["diverged"]
+                                    and (flags.get(r["key"]) or {}).get(name))
+        o = {"label": label, "new_fail": new}
+        x = compare(st, FT, FF, 0.95)
+        if x is not None:
+            o["PC_dQ_bias_off"], o["PC_dQ_bias_off_t"] = x
+            o["power"] = bool(x[0]["ci"][1] < 0 and x[1]["ci"][1] < 0)
+        x = compare(st, TT, TF, 0.95)
+        if x is not None:
+            o["dQ_bias_on"], o["dQ_bias_on_t"] = x
+        x = compare(st, FF, TF, LEV3)
+        if x is not None:
+            o["Q1_dB_qk_off"], o["Q1_dB_qk_off_t"] = x
+            o["Q1_category"] = category(x[0]["ci"], x[1]["ci"])
+        x = compare(st, FT, TT, LEV3)
+        if x is not None:
+            o["dB_qk_on"], o["dB_qk_on_t"] = x
+        if all(k in st["L"] for k in keys):
+            L, Lb, Ls = st["L"], st["Lb"], st["Ls"]
+            c = ci((Lb[FF] - Lb[TF]) - (Lb[FT] - Lb[TT]), 0.95)
+            t = t_ci((Ls[FF] - Ls[TF]) - (Ls[FT] - Ls[TT]), 0.95)
+            o["Q2_interaction"] = {"est": (L[FF] - L[TF]) - (L[FT] - L[TT]), "ci": c, "level": 0.95,
+                                   "category": category(c, t["ci"])}
+            o["Q2_interaction_t"] = t
+        same = {}
+        if "power" in o:
+            same["power"] = o["power"] == main_w.get("power_main")
+        if "Q1_category" in o and "Q1_category" in main_w:
+            same["Q1_category"] = o["Q1_category"] == main_w["Q1_category"]
+        if "Q2_interaction" in o and "Q2_interaction" in main_w:
+            mc = category(main_w["Q2_interaction"]["ci"], main_w["Q2_interaction_t"]["ci"])
+            same["Q2_category"] = o["Q2_interaction"]["category"] == mc
+        o["same_as_main"] = same
+        out[name] = o
+    return out
+
+
+def strict_lines(d, s):
+    out = [f"[폭 {d}]"]
+    for name, o in s.items():
+        parts = [f"새 실패 {o['new_fail']}"]
+        if "PC_dQ_bias_off" in o:
+            t = o["PC_dQ_bias_off_t"]
+            parts.append(f"양성 대조 ΔQ(bias 없음) {fmt_ci(o['PC_dQ_bias_off']['est'], o['PC_dQ_bias_off']['ci'])} | 시드별 t "
+                         f"{fmt_ci(t['est'], t['ci'])} → 검출 {o['power']}")
+        if "Q1_dB_qk_off" in o:
+            t = o["Q1_dB_qk_off_t"]
+            parts.append(f"Q1 ΔB {fmt_ci(o['Q1_dB_qk_off']['est'], o['Q1_dB_qk_off']['ci'])} ({LEV3:.1%}) | 시드별 t "
+                         f"{fmt_ci(t['est'], t['ci'])} → 범주 {o['Q1_category']}")
+        if "dB_qk_on" in o:
+            t = o["dB_qk_on_t"]
+            parts.append(f"ΔB(QK 있음) {fmt_ci(o['dB_qk_on']['est'], o['dB_qk_on']['ci'])} | 시드별 t {fmt_ci(t['est'], t['ci'])}")
+        if "Q2_interaction" in o:
+            q2 = o["Q2_interaction"]
+            parts.append(f"Q2 상호작용 {fmt_ci(q2['est'], q2['ci'])} → 범주 {q2['category']}")
+        parts.append(f"주 기준과 같음 {o['same_as_main']}")
+        out.append(f"  {o['label']}: " + "\n     ".join(parts))
+    return out
+
+
+def spikes_grid(rs):
+    """격자 전체(7점 × 시드 0~2) 손실 튐: 사전 지정 방식(쓸 만한 학습률)과 같은 모델별 1,000 step당 횟수의 평균
+    (관측 step이 없는 모델은 0)과, 횟수 합 ÷ 관측 step 합 × 1,000. 일찍 멈춘 모델은 관측한 step만 센다."""
+    ks = (1.25, 1.5, 2.0)
+    obs = sum(r["spikes"].get("obs_steps") or 0 for r in rs)
+    return {"mean_per1k": {k: float(np.mean([r["spikes"][f"per1k_x{k}"] or 0 for r in rs])) if rs else None for k in ks},
+            "pooled_per1k": {k: 1000.0 * sum(r["spikes"].get(f"x{k}") or 0 for r in rs) / obs if obs else None
+                             for k in ks},
+            "n": len(rs), "n_no_obs": sum(1 for r in rs if not r["spikes"].get("obs_steps"))}
+
+
 def describe(ix, d, keys, M, W, U):
     """기술 통계(설계 §13.1-6, 판정에 쓰지 않음). 칸별 LRS와 부트스트랩 95% 구간·ℓ*·각자 최적 학습률·실패 런 수,
     ΔB의 학습률별 분해(합이 ΔB), 두 칸 모두 실패 런이 없는 학습률만의 LRS·ΔB, Q4의 학습률별 짝 차이."""
@@ -755,11 +924,17 @@ def cmd_main(_):
       양성 대조가 갈리면 그 크기는 검출력 없음, Q1 범주가 갈리면 Q1은 판정 보류.
     - 검출력이 없는 크기의 Q1은 판정 보류나 단서(§13.1-1). 상한 x·x′·x_t(§13.1-2·3). 기술 통계(§13.1-6).
     - 어느 크기에서도 검출력이 없으면 단서를 폭별 출력보다 먼저 찍고 안정성 항목마다 caveat를 단다(§5.2).
-    폭별 계산을 먼저 다 하고 출력한다. 부트스트랩 난수는 폭마다 한 번 뽑는 순서 그대로다."""
+    폭별 계산을 먼저 다 하고 출력한다. 부트스트랩 난수는 폭마다 한 번 뽑는 순서 그대로다.
+    2026-12-31 추가(본 실험 결과 전, 설계 §11, 판정에 쓰지 않음): 손실 튐을 격자 전체(7점 × 시드 0~2)로도 집계하고,
+    회복 실패 기준을 더 엄격하게 바꾼 재판정(STRICT)으로 양성 대조·Q1·QK 있음 ΔB·Q2를 다시 구한다. 재판정은 같은
+    부트스트랩 표본을 쓰고 난수를 더 뽑지 않아 주 분석 출력은 바뀌지 않는다."""
     recs = load(pred=is_main)
     ix = index(recs)
     rng = np.random.default_rng(0)
     res = {"widths": {}}
+    # 2026-12-31 추가(결과 전, 설계 §11): 엄격한 실패 기준 재판정용 표시. 난수를 쓰지 않아 주 분석의 표본은 그대로다.
+    flags, strict_chk = strict_flags(recs)
+    strict = {}
     say("== 학습률 민감도 LRS(Wortsman 식, 실패 런 값은 §4.4 주 규칙) · 짝 부트스트랩 4,000회 + 시드별 t 구간 ==")
     for d in WIDTHS:
         V = {(b, q): cell_matrix(ix, d, b, q) for b in (True, False) for q in (False, True)}
@@ -768,6 +943,7 @@ def cmd_main(_):
             continue
         idx = rng.integers(0, len(SEEDS), size=(B_BOOT, len(GRID), len(SEEDS)))
         res["widths"][d] = width_stats(ix, d, V, complete, idx)
+        strict[d] = strict_width(ix, d, idx, flags, res["widths"][d])
 
     # 양성 대조 단서 규칙(설계 §5.2): 어느 크기에서도 양성 대조가 0 아래가 아니면 bias 안정성 결론을 내리지 않는다
     any_power = any(w.get("power_confirmed") for w in res["widths"].values())
@@ -878,6 +1054,22 @@ def cmd_main(_):
             say(f"  {k}: {x['n']}런, 없음−있음 발산 {x['obs_off_minus_on']:+d}, p = {p if p is None else round(p, 3)} | "
                 f"범주 {x['kinds']} | 짝 {x['pairs']}{' [§5.2 단서]' if note else ''}")
 
+    # 민감도: 더 엄격한 실패 기준 재판정(2026-12-31 결과 전 추가, 설계 §11). 판정에 쓰지 않는다.
+    say("\n== 더 엄격한 실패 기준 재판정(회복 실패 기준만 바꿈, 판정에 쓰지 않는 민감도 분석) ==")
+    ch = strict_chk
+    say(f"주 기준 재현 확인(곡선으로 다시 한 회복 실패 판정이 기록과 같은가, 격자 런 {ch['n_grid']}개 중 수치적 발산 제외): "
+        f"같음 {ch['same']}, 다름 {len(ch['diff'])}, 곡선 없음 {len(ch['no_curve'])}")
+    for x in ch["diff"][:10]:
+        say(f"  다름: {x['key']} 기록 {x['recorded']} / 재판정 {x['replayed']}")
+    for d, s in strict.items():
+        for line in strict_lines(d, s):
+            say(line)
+    res["strict_failure"] = {"criteria": [{"name": n, "gap": g, "steps": s, "label": lab} for n, g, s, lab in STRICT],
+                             "main_criterion": {"gap": RECOVER_GAP, "steps": RECOVER_STEPS, "ma_win": MA_WIN},
+                             "replay_check": ch, "widths": strict}
+    if note:
+        res["strict_failure"]["caveat"] = note
+
     # 보조: 손실 튐(쓸 만한 학습률), 탐색 지표
     say("\n== 손실 튐(쓸 만한 학습률: 칸 최저 + 0.1 이내) · 탐색 지표 ==")
     res["cells"] = {}
@@ -891,6 +1083,9 @@ def cmd_main(_):
                 usable = [lr for lr, x in zip(GRID, m) if x <= np.nanmin(m) + USABLE]
                 rs = [ix[(d, b, q, lr, s)] for lr in usable for s in SEEDS if (d, b, q, lr, s) in ix]
                 sp = {k: float(np.mean([r["spikes"][f"per1k_x{k}"] or 0 for r in rs])) for k in (1.25, 1.5, 2.0)}
+                # 격자 전체 집계(2026-12-31 결과 전 추가, 설계 §11): 쓸 만한 학습률 범위는 칸마다 넓이가 달라 세는
+                # 모델 수가 달라지므로, 7점 × 시드 0~2 전체도 함께 낸다
+                sg = spikes_grid([ix[(d, b, q, lr, s)] for lr in GRID for s in SEEDS if (d, b, q, lr, s) in ix])
                 expl = {}
                 for lr in GRID:
                     rr = [ix[(d, b, q, lr, s)] for s in SEEDS if (d, b, q, lr, s) in ix]
@@ -918,9 +1113,12 @@ def cmd_main(_):
                                 "n_div": sum(r["diverged"] for r in rr), "n": len(rr),
                                 "flags": sum(r["precision_flag"] for r in rr)}
                 name = f"d={d},qk={'on' if q else 'off'},bias={'on' if b else 'off'}"
-                res["cells"][name] = {"usable_lrs": usable, "spikes_per1k": sp, "explore": expl,
+                res["cells"][name] = {"usable_lrs": usable, "spikes_per1k": sp, "spikes_grid": sg, "explore": expl,
                                       "seed_mean": m.tolist()}
                 say(f"  {name}: 쓸 만한 lr {usable} 손실 튐/1k {({k: round(v, 2) for k, v in sp.items()})}")
+                say(f"     격자 전체({sg['n']}개 모델, 관측 step 없는 모델 {sg['n_no_obs']}개) 손실 튐/1k: 모델 평균 "
+                    f"{({k: g3(v) for k, v in sg['mean_per1k'].items()})}, 관측 step 합 기준 "
+                    f"{({k: g3(v) for k, v in sg['pooled_per1k'].items()})}")
                 say("     lr별 최대 att logit " + " ".join(f"{lr:g}:{v['att_max']:.3g}" for lr, v in expl.items()))
                 say("     lr별 최대 |log Z| " + " ".join(f"{lr:g}:{v['logz_absmax']:.3g}" for lr, v in expl.items()))
                 say("     lr별 E2 log Z 평균(마지막) " + " ".join(f"{lr:g}:{g3(v['E2_logz_mean_last'])}"

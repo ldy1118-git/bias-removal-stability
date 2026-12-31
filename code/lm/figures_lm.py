@@ -1,9 +1,9 @@
-"""언어 모델 추가 실험의 논문 그림·표(구성안 2026-12-25의 그림 1~3, 표 6~8). 본 실험 결과를 보기 전에 만들고
+"""언어 모델 추가 실험의 논문 그림·표(그림 1~3, 표 7~9. 구성안 2026-12-25의 표 6~8을 원고에서 판정 표가 표 6이 되며 하나씩 밀었다, 2026-12-31). 본 실험 결과를 보기 전에 만들고
 가짜 자료로만 시험했다(code/lm/sim/fake_results.py). 판정은 하지 않고 analyze_lm.py가 낸 값을 옮겨 그리기만 한다.
 
     python code/lm/analyze_lm.py main            # 먼저 results_lm/analysis_main.json을 만든다
     python code/lm/analyze_lm.py gate --precision fp16 ; python code/lm/analyze_lm.py gate --precision fp32
-    python code/lm/figures_lm.py all             # 그림 1~3과 표 6~8
+    python code/lm/figures_lm.py all             # 그림 1~3과 표 7~9
     python code/lm/figures_lm.py all --res <결과 폴더> --out <출력 폴더>
 
 그림 1: 학습률별 최종 검증 loss. 행 = QK-norm 없음·있음, 열 = 폭. 칸마다 bias 있음·없음 두 선.
@@ -12,8 +12,8 @@
         검출력이 확인되지 않은 폭은 회색. 음수 = bias를 빼면(또는 QK-norm을 넣으면) 덜 민감.
 그림 3(탐색): 층 최댓값으로 줄인 최대 attention logit과 잔차 최댓값의 학습 중 변화. 폭 256, 시드 0,
         학습률 1e-2·1e-1(fp32 관문 학습률 가운데 둘, 결과 전에 정함), 색 = bias, 선 모양 = QK-norm.
-표 6: fp16 P1과 fp32 관문(analysis_gate_fp16/fp32.json). 표 7: 칸별 LRS·구간·ℓ*·최적 학습률·실패 수.
-표 8: 폭별 판정 요약(ΔQ, ΔB, 상호작용, Q4, 판정 문장). 표는 마크다운(tables_lm.md)으로 쓴다.
+표 7: fp16 P1과 fp32 관문(analysis_gate_fp16/fp32.json). 표 8: 칸별 LRS·구간·ℓ*·최적 학습률·실패 수.
+표 9: 폭별 판정 요약(ΔQ, ΔB, 상호작용, Q4, 판정 문장). 표는 마크다운(tables_lm.md)으로 쓴다.
 """
 from __future__ import annotations
 
@@ -217,7 +217,7 @@ def ci_s(c, sign=True):
 
 
 def table6(res):
-    out = ["### 표 6. fp16 P1과 fp32 관문(폭 256, 시드 0)", "",
+    out = ["### 표 7. fp16 P1과 fp32 관문(폭 256, 시드 0)", "",
            "| 정밀도 | bias | 학습률 | QK 없음: 실패(step) | 최대 logit | 잔차 최댓값 | 검증 loss | "
            "QK 있음: 실패(step) | 최대 logit | 잔차 최댓값 | 검증 loss | 충족 |",
            "|---|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -248,7 +248,7 @@ def table6(res):
 
 
 def table7(an):
-    out = ["### 표 7. 칸별 학습률 민감도(LRS)와 구간, ℓ*, 각자 최적 학습률, 학습 실패 수", "",
+    out = ["### 표 8. 칸별 학습률 민감도(LRS)와 구간, ℓ*, 각자 최적 학습률, 학습 실패 수", "",
            "| 폭 | 칸 | LRS | 95% 구간 | ℓ* | 최적 학습률 | 실패 런 | 실패 종류 | LRS(Wortsman 정의) | LRS(유니그램 대체) |",
            "|---|---|---|---|---|---|---|---|---|---|"]
     for d in WIDTHS:
@@ -271,7 +271,7 @@ def table7(an):
 
 
 def table8(an):
-    out = ["### 표 8. 폭별 판정 요약", "",
+    out = ["### 표 9. 폭별 판정 요약", "",
            "| 폭 | 검출력 확인 | ΔQ (bias 없음) [95%] | ΔB (QK 없음) [98.3%] | ΔB (QK 있음) [98.3%] | 상호작용 [95%] | "
            "Q4 QK 없음 | Q4 QK 있음 | Q1 판정 |",
            "|---|---|---|---|---|---|---|---|---|"]
